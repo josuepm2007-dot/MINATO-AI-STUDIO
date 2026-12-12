@@ -1,3 +1,5 @@
+from urllib.parse import urlparse
+
 from app.providers.openai_compatible import OpenAICompatibleProvider
 
 
@@ -17,11 +19,12 @@ class ProviderFactory:
         if not all([api_key, model, url]):
             raise ValueError(f"Configuración incompleta: {name}")
 
-        if not url.startswith("https://"):
+        parsed = urlparse(str(url).strip())
+        if parsed.scheme != "https" or not parsed.netloc:
             raise ValueError("El endpoint debe utilizar HTTPS.")
 
         return OpenAICompatibleProvider(
             api_key=api_key,
             model=model,
-            url=url
+            url=str(url).strip()
         )

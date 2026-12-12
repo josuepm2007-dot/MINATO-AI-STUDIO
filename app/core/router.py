@@ -59,8 +59,10 @@ class AIRouter:
                 response = self.request(provider, messages)
                 self.logger.info("Respuesta recibida de %s", provider)
 
+                model = self.providers.get(provider, {}).get("model", "")
                 return {
                     "provider": provider,
+                    "model": model,
                     "response": response
                 }
 

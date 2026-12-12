@@ -13,11 +13,12 @@ from app.agents.agent_panel import AgentPanel
 from app.workspace.rollback import RollbackManager
 from app.providers.provider_manager import ProviderManager
 from app.core.router import AIRouter
+from app.core.conversations import ConversationManager
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTextEdit, QLineEdit, QTabWidget,
-    QListWidget, QMessageBox, QFileDialog, QComboBox, QInputDialog
+    QListWidget, QListWidgetItem, QMessageBox, QFileDialog, QComboBox, QInputDialog
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,39 +79,16 @@ workspace = load_json(WORKSPACE_FILE, {"path": ""})
 
 
 def init_database():
-    with sqlite3.connect(DATABASE) as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                role TEXT,
-                content TEXT,
-                provider TEXT,
-                created_at TEXT
-            )
-        """)
-
-
-def save_message(role, content, provider=""):
-    with sqlite3.connect(DATABASE) as db:
-        db.execute(
-            "INSERT INTO messages VALUES (NULL, ?, ?, ?, ?)",
-            (role, content, provider, datetime.now().isoformat())
-        )
-
-
-def get_history():
-    with sqlite3.connect(DATABASE) as db:
-        return db.execute(
-            "SELECT role, content FROM messages ORDER BY id DESC LIMIT 30"
-        ).fetchall()[::-1]
+    ConversationManager(DATABASE).init_database()
 
 
 class AIWorker(QThread):
-    finished_response = Signal(str, str)
-    failed = Signal(str)
+    finished_response = Signal(int, str, str, str)
+    failed = Signal(int, str)
 
-    def __init__(self, provider, messages):
+    def __init__(self, conversation_id, provider, messages):
         super().__init__()
+        self.conversation_id = conversation_id
         self.provider = provider
         self.messages = messages
 
@@ -124,15 +102,15 @@ class AIWorker(QThread):
             )
 
             self.finished_response.emit(
+                self.conversation_id,
                 result["response"],
-                result["provider"]
+                result["provider"],
+                result.get("model", "")
             )
 
         except Exception as error:
-            self.failed.emit(str(error))
+            self.failed.emit(self.conversation_id, str(error))
 
-
-class MainWindow(QMainWindow):
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -141,7 +119,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("MINATO AI STUDIO")
         self.resize(1250, 800)
 
-        self.history = get_history()
+        self.conversations = ConversationManager(DATABASE)
+        self.current_conversation_id = self.conversations.ensure_default_conversation()
         self.router = AIRouter()
         self.current_file = None
         self.worker = None
@@ -222,54 +201,208 @@ class MainWindow(QMainWindow):
 
     def build_chat(self):
         page = QWidget()
-        layout = QVBoxLayout(page)
+        root = QHBoxLayout(page)
+
+        sidebar = QVBoxLayout()
+        sidebar.addWidget(QLabel("CONVERSACIONES"))
+
+        self.conversation_list = QListWidget()
+        self.conversation_list.setMinimumWidth(220)
+        self.conversation_list.setMaximumWidth(270)
+        self.conversation_list.itemClicked.connect(self.on_conversation_clicked)
+        sidebar.addWidget(self.conversation_list)
+
+        conv_buttons = QHBoxLayout()
+
+        self.new_conv_button = QPushButton("Nueva")
+        self.new_conv_button.clicked.connect(self.create_conversation)
+
+        self.rename_conv_button = QPushButton("Renombrar")
+        self.rename_conv_button.clicked.connect(self.rename_conversation)
+
+        self.delete_conv_button = QPushButton("Eliminar")
+        self.delete_conv_button.clicked.connect(self.delete_conversation)
+
+        conv_buttons.addWidget(self.new_conv_button)
+        conv_buttons.addWidget(self.rename_conv_button)
+        conv_buttons.addWidget(self.delete_conv_button)
+        sidebar.addLayout(conv_buttons)
+
+        chat_area = QVBoxLayout()
 
         top = QHBoxLayout()
 
         self.provider_combo = QComboBox()
         self.refresh_provider_combo()
 
+        self.conversation_title_label = QLabel("CONVERSACIÓN")
+        self.conversation_title_label.setStyleSheet(
+            "font-weight:bold;color:#a78bfa;"
+        )
+
+        top.addWidget(self.conversation_title_label)
+        top.addStretch()
         top.addWidget(QLabel("Proveedor:"))
         top.addWidget(self.provider_combo)
-        top.addStretch()
 
-        clear = QPushButton("Nueva conversación")
-        clear.clicked.connect(self.clear_chat)
-        top.addWidget(clear)
-
-        layout.addLayout(top)
+        chat_area.addLayout(top)
 
         self.chat_display = QTextEdit()
         self.chat_display.setReadOnly(True)
-        layout.addWidget(self.chat_display)
+        chat_area.addWidget(self.chat_display)
 
         self.input = QTextEdit()
         self.input.setPlaceholderText("Escribe tu mensaje...")
         self.input.setMaximumHeight(110)
-        layout.addWidget(self.input)
+        chat_area.addWidget(self.input)
 
-        send = QPushButton("ENVIAR MENSAJE")
-        send.clicked.connect(self.send_message)
-        layout.addWidget(send)
+        self.send_button = QPushButton("ENVIAR MENSAJE")
+        self.send_button.clicked.connect(self.send_message)
+        chat_area.addWidget(self.send_button)
+
+        root.addLayout(sidebar, 1)
+        root.addLayout(chat_area, 3)
 
         self.tabs.addTab(page, "CHAT IA")
 
-        for role, content in self.history:
-            self.display_message(role, content)
+        self.refresh_conversation_list(select_id=self.current_conversation_id)
+        self.load_conversation(self.current_conversation_id)
 
-    def display_message(self, role, content):
+    def _escape_html(self, text):
+        return (
+            str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+
+    def _set_chat_busy(self, busy):
+        enabled = not busy
+        self.input.setEnabled(enabled)
+        self.send_button.setEnabled(enabled)
+        self.provider_combo.setEnabled(enabled)
+        self.conversation_list.setEnabled(enabled)
+        self.new_conv_button.setEnabled(enabled)
+        self.rename_conv_button.setEnabled(enabled)
+        self.delete_conv_button.setEnabled(enabled)
+
+    def refresh_conversation_list(self, select_id=None):
+        self.conversation_list.blockSignals(True)
+        self.conversation_list.clear()
+
+        conversations = self.conversations.list_conversations()
+        target_row = 0
+
+        for index, conv in enumerate(conversations):
+            label = f"{conv['title']} ({conv['message_count']})"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, conv["id"])
+            self.conversation_list.addItem(item)
+            if select_id is not None and conv["id"] == select_id:
+                target_row = index
+
+        if self.conversation_list.count() > 0:
+            self.conversation_list.setCurrentRow(target_row)
+
+        self.conversation_list.blockSignals(False)
+
+    def on_conversation_clicked(self, item):
+        if self.worker and self.worker.isRunning():
+            return
+
+        conv_id = item.data(Qt.ItemDataRole.UserRole)
+        if conv_id is not None:
+            self.load_conversation(conv_id)
+
+    def load_conversation(self, conversation_id):
+        conv = self.conversations.get_conversation(conversation_id)
+        if not conv:
+            conversation_id = self.conversations.ensure_default_conversation()
+            conv = self.conversations.get_conversation(conversation_id)
+
+        self.current_conversation_id = conv["id"]
+        self.conversation_title_label.setText(conv["title"])
+        self.chat_display.clear()
+
+        for msg in self.conversations.get_messages(self.current_conversation_id):
+            self.display_message(
+                msg["role"],
+                msg["content"],
+                msg.get("provider", ""),
+                msg.get("model", "")
+            )
+
+    def create_conversation(self):
+        if self.worker and self.worker.isRunning():
+            return
+
+        conv = self.conversations.create_conversation()
+        self.refresh_conversation_list(select_id=conv["id"])
+        self.load_conversation(conv["id"])
+
+    def rename_conversation(self):
+        if self.worker and self.worker.isRunning():
+            return
+
+        conv = self.conversations.get_conversation(self.current_conversation_id)
+        if not conv:
+            return
+
+        new_title, ok = QInputDialog.getText(
+            self,
+            "Renombrar conversación",
+            "Nuevo título:",
+            text=conv["title"]
+        )
+
+        if not ok:
+            return
+
+        try:
+            self.conversations.rename_conversation(self.current_conversation_id, new_title)
+            self.refresh_conversation_list(select_id=self.current_conversation_id)
+            self.load_conversation(self.current_conversation_id)
+        except ValueError as error:
+            QMessageBox.warning(self, "MINATO AI", str(error))
+
+    def delete_conversation(self):
+        if self.worker and self.worker.isRunning():
+            return
+
+        conv = self.conversations.get_conversation(self.current_conversation_id)
+        if not conv:
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "Eliminar conversación",
+            f"¿Eliminar la conversación '{conv['title']}' y su historial?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        next_id = self.conversations.delete_conversation(self.current_conversation_id)
+        self.refresh_conversation_list(select_id=next_id)
+        self.load_conversation(next_id)
+
+    def display_message(self, role, content, provider="", model=""):
         name = "TÚ" if role == "user" else "MINATO AI"
         color = "#00bfff" if role == "user" else "#a78bfa"
 
-        safe = (
-            content.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\n", "<br>")
-        )
+        meta = ""
+        if role == "assistant" and (provider or model):
+            details = self._escape_html(provider)
+            if model:
+                details = f"{details} ({self._escape_html(model)})" if details else self._escape_html(model)
+            meta = f' <span style="color:#7dd3fc;font-size:11px;">· {details}</span>'
+
+        safe = self._escape_html(content).replace("\n", "<br>")
 
         self.chat_display.append(
-            f'<p style="color:{color};"><b>{name}</b></p>'
+            f'<p style="color:{color};"><b>{name}</b>{meta}</p>'
             f'<p>{safe}</p><hr>'
         )
 
@@ -277,6 +410,9 @@ class MainWindow(QMainWindow):
         text = self.input.toPlainText().strip()
 
         if not text:
+            return
+
+        if self.worker and self.worker.isRunning():
             return
 
         available = self.router.available_providers()
@@ -295,10 +431,19 @@ class MainWindow(QMainWindow):
         if not preferred:
             preferred = available[0]
 
-        self.input.clear()
+        conv_id = self.current_conversation_id
+        previous_context = self.conversations.get_context_messages(conv_id, limit=20)
 
+        self.input.clear()
         self.display_message("user", text)
-        save_message("user", text, preferred)
+
+        preferred_model = self.router.providers.get(preferred, {}).get("model", "")
+        self.conversations.add_message(conv_id, "user", text, preferred, preferred_model)
+        self.refresh_conversation_list(select_id=conv_id)
+
+        updated_conv = self.conversations.get_conversation(conv_id)
+        if updated_conv:
+            self.conversation_title_label.setText(updated_conv["title"])
 
         messages = [
             {
@@ -312,20 +457,14 @@ class MainWindow(QMainWindow):
             }
         ]
 
-        # Historial anterior: evita duplicar el mensaje actual.
-        messages.extend([
-            {"role": role, "content": content}
-            for role, content in self.history[-20:]
-        ])
-
+        # Contexto exclusivo de esta conversación (sin duplicar el mensaje actual).
+        messages.extend(previous_context)
         messages.append({
             "role": "user",
             "content": text
         })
 
-        self.history.append(("user", text))
-
-        self.worker = AIWorker(preferred, messages)
+        self.worker = AIWorker(conv_id, preferred, messages)
 
         self.worker.finished_response.connect(
             self.on_response
@@ -335,47 +474,38 @@ class MainWindow(QMainWindow):
             self.on_error
         )
 
-        self.input.setEnabled(False)
+        self._set_chat_busy(True)
         self.worker.start()
 
-    def on_response(self, response, provider):
-        self.display_message("assistant", response)
-
-        save_message(
+    def on_response(self, conversation_id, response, provider, model):
+        self.conversations.add_message(
+            conversation_id,
             "assistant",
             response,
-            provider
+            provider,
+            model
         )
 
-        self.history.append(("assistant", response))
+        if conversation_id == self.current_conversation_id:
+            self.display_message("assistant", response, provider, model)
 
-        self.input.setEnabled(True)
+        self.refresh_conversation_list(select_id=self.current_conversation_id)
+        self._set_chat_busy(False)
 
-        # Indica qué proveedor respondió realmente.
+        info = f"{provider} ({model})" if model else provider
         self.statusBar().showMessage(
-            f"Respuesta recibida de {provider}",
+            f"Respuesta recibida de {info}",
             8000
         )
 
-    def on_error(self, error):
+    def on_error(self, conversation_id, error):
         QMessageBox.warning(
             self,
             "MINATO AI - ERROR",
             error
         )
 
-        self.input.setEnabled(True)
-
-    def clear_chat(self):
-        answer = QMessageBox.question(
-            self,
-            "Nueva conversación",
-            "¿Limpiar la conversación visible?"
-        )
-
-        if answer == QMessageBox.StandardButton.Yes:
-            self.chat_display.clear()
-            self.history = []
+        self._set_chat_busy(False)
 
     # PROVIDERS
 
@@ -470,6 +600,7 @@ class MainWindow(QMainWindow):
         self.current_file = None
         self.editor.clear()
         self.refresh_files()
+        self.refresh_backups()
 
     def refresh_files(self):
         self.file_list.clear()
@@ -589,6 +720,7 @@ class MainWindow(QMainWindow):
         buttons.addWidget(restore)
         layout.addLayout(buttons)
 
+        self.refresh_backups()
         return page
 
     def refresh_backups(self):
@@ -600,12 +732,12 @@ class MainWindow(QMainWindow):
 
         manager = RollbackManager(base)
 
-        for backup in manager.list_backups():
-            if "_before_restore" in backup.parts:
+        for record in manager.list_backups():
+            timestamp = record["timestamp"]
+            if timestamp.startswith("before-restore-") or "_before_restore" in timestamp:
                 continue
 
-            item = backup.relative_to(BACKUPS)
-            self.backup_list.addItem(str(item))
+            self.backup_list.addItem(f"{timestamp}/{record['relative_path']}")
 
     def restore_selected_backup(self):
         selected = self.backup_list.currentItem()
@@ -623,7 +755,7 @@ class MainWindow(QMainWindow):
             self,
             "Confirmar restauración",
             "Se restaurará esta copia y se guardará la versión actual "
-            "como respaldo de seguridad. ¿Continuar?\\n\\n"
+            "como respaldo de seguridad. ¿Continuar?\n\n"
             + selected.text(),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
@@ -634,10 +766,10 @@ class MainWindow(QMainWindow):
 
         try:
             manager = RollbackManager(base)
-            restored = manager.restore(backup, approved=True)
+            result = manager.restore(backup, approved=True)
 
             QMessageBox.information(
-                self, "MINATO", f"Archivo restaurado:\\n{restored}"
+                self, "MINATO", f"Archivo restaurado:\n{result['restored']}"
             )
 
             self.refresh_files()

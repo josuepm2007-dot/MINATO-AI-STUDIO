@@ -1,6 +1,7 @@
 import json
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -30,6 +31,10 @@ class ProviderTestWorker(QThread):
 
             if not all((key, url, model)):
                 raise ValueError("Completa API Key, endpoint y modelo.")
+
+            parsed = urlparse(url)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise ValueError("El endpoint debe utilizar HTTPS válido.")
 
             payload = {
                 "model": model,
@@ -313,6 +318,13 @@ class ProviderManager(QWidget):
         if not all(config.values()):
             QMessageBox.warning(
                 self, "MINATO", "Completa API Key, endpoint y modelo."
+            )
+            return
+
+        parsed = urlparse(config["url"])
+        if parsed.scheme != "https" or not parsed.netloc:
+            QMessageBox.warning(
+                self, "MINATO", "El endpoint debe utilizar HTTPS válido."
             )
             return
 

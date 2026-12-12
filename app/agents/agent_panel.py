@@ -193,9 +193,7 @@ class AgentPanel(QWidget):
         answer = QMessageBox.question(
             self,
             "RESTAURAR BACKUP",
-            "¿Restaurar esta versión?
-
-"
+            "¿Restaurar esta versión?\n\n"
             "El archivo actual será respaldado antes de restaurarlo.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
