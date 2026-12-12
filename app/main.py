@@ -11,6 +11,7 @@ from datetime import datetime
 from PySide6.QtCore import Qt, QThread, Signal
 from app.agents.agent_panel import AgentPanel
 from app.workspace.rollback import RollbackManager
+from app.providers.provider_manager import ProviderManager
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -359,101 +360,31 @@ class MainWindow(QMainWindow):
     # PROVIDERS
 
     def build_providers(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-
-        self.provider_list = QListWidget()
-        self.provider_list.addItems(providers.keys())
-        layout.addWidget(self.provider_list)
-
-        self.api_key = QLineEdit()
-        self.api_key.setPlaceholderText("API Key")
-        self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
-
-        self.api_url = QLineEdit()
-        self.api_url.setPlaceholderText("URL de la API")
-
-        self.api_model = QLineEdit()
-        self.api_model.setPlaceholderText("Nombre del modelo")
-
-        layout.addWidget(QLabel("API Key"))
-        layout.addWidget(self.api_key)
-        layout.addWidget(QLabel("Endpoint"))
-        layout.addWidget(self.api_url)
-        layout.addWidget(QLabel("Modelo"))
-        layout.addWidget(self.api_model)
-
-        self.provider_list.currentTextChanged.connect(
-            self.load_provider
+        self.provider_manager = ProviderManager(providers)
+        self.provider_manager.config_changed.connect(
+            self.refresh_provider_selectors
         )
-
-        save = QPushButton("GUARDAR PROVEEDOR")
-        save.clicked.connect(self.save_provider)
-        layout.addWidget(save)
-
-        add = QPushButton("AÑADIR PROVEEDOR")
-        add.clicked.connect(self.add_provider)
-        layout.addWidget(add)
-
-        self.tabs.addTab(page, "PROVEEDORES")
-
-        if self.provider_list.count():
-            self.provider_list.setCurrentRow(0)
-
-    def load_provider(self, name):
-        data = providers.get(name, {})
-
-        self.api_key.setText(data.get("key", ""))
-        self.api_url.setText(data.get("url", ""))
-        self.api_model.setText(data.get("model", ""))
-
-    def save_provider(self):
-        name = self.provider_list.currentItem()
-
-        if not name:
-            return
-
-        name = name.text()
-
-        providers[name] = {
-            "key": self.api_key.text().strip(),
-            "url": self.api_url.text().strip(),
-            "model": self.api_model.text().strip()
-        }
-
-        save_json(PROVIDERS_FILE, providers)
+        self.tabs.addTab(self.provider_manager, "PROVEEDORES")
 
         self.provider_combo.clear()
         self.provider_combo.addItems(providers.keys())
 
-        QMessageBox.information(
-            self, "MINATO", "Proveedor guardado."
-        )
+    def refresh_provider_selectors(self):
+        active = [
+            name for name, config in providers.items()
+            if config.get("enabled", True)
+        ]
 
-    def add_provider(self):
-        name, ok = QInputDialog.getText(
-            self, "Nuevo proveedor", "Nombre:"
-        )
+        current = self.provider_combo.currentText()
 
-        if not ok or not name.strip():
-            return
+        self.provider_combo.blockSignals(True)
+        self.provider_combo.clear()
+        self.provider_combo.addItems(active)
 
-        name = name.strip()
+        if current in active:
+            self.provider_combo.setCurrentText(current)
 
-        if name in providers:
-            QMessageBox.warning(self, "MINATO", "Ya existe.")
-            return
-
-        providers[name] = {
-            "key": "",
-            "url": "",
-            "model": ""
-        }
-
-        save_json(PROVIDERS_FILE, providers)
-
-        self.provider_list.addItem(name)
-        self.provider_combo.addItem(name)
+        self.provider_combo.blockSignals(False)
 
     # WORKSPACE
 
