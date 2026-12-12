@@ -244,13 +244,7 @@ PROYECTO:
         if not raw:
             raise ValueError("El proveedor devolvió una respuesta vacía.")
 
-        if raw.startswith("{"):
-            try:
-                return json.loads(raw)
-            except json.JSONDecodeError:
-                pass
-
-        fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
         candidate = fenced.group(1) if fenced else raw
 
         if not candidate.startswith("{"):
@@ -260,6 +254,85 @@ PROYECTO:
                 candidate = candidate[start:end + 1]
 
         return json.loads(candidate)
+
+    @staticmethod
+    def apply_edits_to_text(original_text, edits):
+        if not isinstance(edits, list) or not edits:
+            raise ValueError("La lista de bloques 'edits' está vacía.")
+        updated = original_text
+        for idx, edit in enumerate(edits):
+            if not isinstance(edit, dict):
+                raise ValueError(f"Bloque edit #{idx + 1} inválido.")
+            search = edit.get("search")
+            replace = edit.get("replace")
+            if not isinstance(search, str) or not search or not isinstance(replace, str):
+                raise ValueError(f"Bloque edit #{idx + 1} requiere 'search' y 'replace' de texto.")
+            count = updated.count(search)
+            if count == 0:
+                raise ValueError(f"Bloque search #{idx + 1} no encontrado en el archivo.")
+            if count > 1:
+                raise ValueError(f"Bloque search #{idx + 1} es ambiguo ({count} coincidencias).")
+            updated = updated.replace(search, replace, 1)
+        return updated
+
+    def _validate_proposed_items(self, raw_changes):
+        validated = []
+        for item in raw_changes:
+            if not isinstance(item, dict):
+                continue
+
+            rel_path = str(item.get("path", "")).strip()
+            action = str(item.get("action", "modify")).strip().lower()
+            reason = str(item.get("reason", "")).strip()
+            edits = item.get("edits")
+            content = item.get("content")
+
+            if not rel_path:
+                continue
+
+            target = self.safe_path(rel_path)
+
+            if action == "create" and not target.exists():
+                if not isinstance(content, str):
+                    continue
+                validated.append({
+                    "path": rel_path,
+                    "action": "create",
+                    "reason": reason,
+                    "content": content,
+                    "mode": "full",
+                })
+                continue
+
+            if not target.is_file():
+                continue
+
+            resolved_content = None
+            mode = "full"
+            if isinstance(edits, list) and edits:
+                try:
+                    original_text = target.read_text(encoding="utf-8")
+                    resolved_content = self.apply_edits_to_text(original_text, edits)
+                    mode = f"patch ({len(edits)} bloque(s))"
+                except (ValueError, UnicodeDecodeError, OSError) as err:
+                    self.logger.warning("No se pudo aplicar patch en %s: %s", rel_path, err)
+
+            if resolved_content is None and isinstance(content, str):
+                resolved_content = content
+                mode = "full"
+
+            if resolved_content is None:
+                continue
+
+            validated.append({
+                "path": rel_path,
+                "action": "modify",
+                "reason": reason,
+                "content": resolved_content,
+                "mode": mode,
+            })
+
+        return validated
 
     def propose_changes(self, task, provider=None):
         files = self.select_relevant_files(task, max_files=20)
@@ -285,14 +358,18 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
       "path": "ruta/relativa/del/archivo.py",
       "action": "modify",
       "reason": "Por qué se cambia",
-      "content": "Contenido completo actualizado del archivo"
+      "edits": [
+        {
+          "search": "fragmento exacto existente y único en el archivo",
+          "replace": "fragmento de reemplazo"
+        }
+      ]
     }
   ]
 }
 Reglas:
-- Usa "action": "modify" para archivos existentes o "create" para archivos nuevos.
+- Para modificar archivos existentes prefiere "edits" (bloques exactos "search"/"replace") en vez de reescribir archivos grandes; también puedes usar "content" completo para archivos nuevos ("action": "create") o pequeños.
 - Usa únicamente rutas relativas dentro del proyecto (sin '..' ni rutas absolutas).
-- Incluye el contenido completo del archivo en "content".
 - No afirmes haber ejecutado pruebas ni modificado archivos.
 """
             },
@@ -315,37 +392,7 @@ PROYECTO:
         if not isinstance(raw_changes, list):
             raise ValueError("La propuesta del agente no contiene una lista válida de cambios.")
 
-        validated = []
-        for item in raw_changes:
-            if not isinstance(item, dict):
-                continue
-
-            rel_path = str(item.get("path", "")).strip()
-            action = str(item.get("action", "modify")).strip().lower()
-            content = item.get("content")
-            reason = str(item.get("reason", "")).strip()
-
-            if not rel_path or not isinstance(content, str):
-                continue
-
-            target = self.safe_path(rel_path)
-
-            if action == "create" and not target.exists():
-                validated.append({
-                    "path": rel_path,
-                    "action": "create",
-                    "reason": reason,
-                    "content": content,
-                })
-            else:
-                if not target.is_file():
-                    continue
-                validated.append({
-                    "path": rel_path,
-                    "action": "modify",
-                    "reason": reason,
-                    "content": content,
-                })
+        validated = self._validate_proposed_items(raw_changes)
 
         self.logger.info(
             "Propuesta generada por %s (%d cambios válidos)",
@@ -394,13 +441,19 @@ Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
       "path": "ruta/relativa.py",
       "action": "modify",
       "reason": "Qué corrige este cambio",
-      "content": "Contenido completo corregido del archivo"
+      "edits": [
+        {
+          "search": "fragmento exacto existente",
+          "replace": "fragmento corregido"
+        }
+      ]
     }
   ]
 }
 Reglas:
 - No inventes archivos ni funciones.
 - Usa únicamente rutas relativas dentro del proyecto.
+- Prefiere "edits" precisos o "content" completo si es archivo nuevo o pequeño.
 """
             },
             {
@@ -424,31 +477,7 @@ PROYECTO:
         if not isinstance(raw_changes, list):
             raw_changes = []
 
-        validated = []
-        for item in raw_changes:
-            if not isinstance(item, dict):
-                continue
-            rel_path = str(item.get("path", "")).strip()
-            action = str(item.get("action", "modify")).strip().lower()
-            content = item.get("content")
-            reason = str(item.get("reason", "")).strip()
-            if not rel_path or not isinstance(content, str):
-                continue
-            target = self.safe_path(rel_path)
-            if action == "create" and not target.exists():
-                validated.append({
-                    "path": rel_path,
-                    "action": "create",
-                    "reason": reason,
-                    "content": content,
-                })
-            elif target.is_file():
-                validated.append({
-                    "path": rel_path,
-                    "action": "modify",
-                    "reason": reason,
-                    "content": content,
-                })
+        validated = self._validate_proposed_items(raw_changes)
 
         self.logger.info("Diagnóstico asistido completado (%d correcciones)", len(validated))
         return {
@@ -457,6 +486,102 @@ PROYECTO:
             "model": result.get("model", ""),
             "static_analysis": static_report,
             "changes": validated,
+        }
+
+    def apply_all_changes(self, proposed_changes, approved=False):
+        self.permissions.check("write")
+        if not approved:
+            raise PermissionError("Se necesita autorización explícita para aplicar múltiples cambios.")
+        if not isinstance(proposed_changes, list) or not proposed_changes:
+            raise ValueError("No hay cambios propuestos para aplicar.")
+
+        prepared = []
+        for item in proposed_changes:
+            rel_path = item.get("path", "")
+            action = item.get("action", "modify")
+            content = item.get("content", "")
+            if action == "create":
+                change = self.prepare_creation(rel_path, content)
+            else:
+                change = self.prepare_change(rel_path, content)
+            diff = self.preview_change(change)
+            if diff:
+                prepared.append(change)
+
+        results = []
+        for change in prepared:
+            results.append(self.apply_change(change, approved=True))
+        return results
+
+    def run_autonomous_cycle(
+        self,
+        task="",
+        provider=None,
+        max_iterations=2,
+        approved_write=False,
+        approved_exec=False,
+    ):
+        self.permissions.check("read")
+        self.permissions.check("execute")
+        self.permissions.check("write")
+        if not (approved_write and approved_exec):
+            raise PermissionError(
+                "El ciclo autónomo requiere aprobación explícita de ejecución y escritura."
+            )
+
+        tools = AgentTools(self.workspace, self.permissions)
+        steps = []
+        applied = []
+
+        if task.strip():
+            proposal = self.propose_changes(task, provider=provider)
+            steps.append({
+                "stage": "propose",
+                "summary": proposal.get("summary", ""),
+                "changes_count": len(proposal.get("changes", [])),
+            })
+            if proposal.get("changes"):
+                batch = self.apply_all_changes(proposal["changes"], approved=True)
+                applied.extend(batch)
+                steps.append({"stage": "apply_proposal", "applied": len(batch)})
+
+        test_result = tools.run_tests(approved=True)
+        steps.append({
+            "stage": "tests",
+            "iteration": 0,
+            "ok": test_result["ok"],
+            "returncode": test_result["returncode"],
+        })
+
+        iteration = 0
+        while not test_result["ok"] and iteration < max_iterations:
+            iteration += 1
+            error_blob = (test_result.get("stdout", "") + "\n" + test_result.get("stderr", "")).strip()
+            diagnosis = self.diagnose_and_fix(error_blob, task=task, provider=provider)
+            steps.append({
+                "stage": "diagnose",
+                "iteration": iteration,
+                "summary": diagnosis.get("summary", ""),
+                "changes_count": len(diagnosis.get("changes", [])),
+            })
+            if not diagnosis.get("changes"):
+                break
+            batch = self.apply_all_changes(diagnosis["changes"], approved=True)
+            applied.extend(batch)
+            steps.append({"stage": "apply_fix", "iteration": iteration, "applied": len(batch)})
+            test_result = tools.run_tests(approved=True)
+            steps.append({
+                "stage": "tests",
+                "iteration": iteration,
+                "ok": test_result["ok"],
+                "returncode": test_result["returncode"],
+            })
+
+        return {
+            "ok": test_result["ok"],
+            "steps": steps,
+            "applied": applied,
+            "final_tests": test_result,
         }
 
     def prepare_change(self, relative_path, new_content):

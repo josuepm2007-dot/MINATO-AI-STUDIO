@@ -1,4 +1,5 @@
 import ast
+import os
 import re
 import shlex
 import subprocess
@@ -96,6 +97,7 @@ class AgentTools:
         tokens = self.validate_command(command)
         started = time.monotonic()
 
+        run_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         completed = subprocess.run(
             tokens,
             cwd=str(self.workspace),
@@ -103,6 +105,7 @@ class AgentTools:
             text=True,
             timeout=timeout,
             shell=False,
+            env=run_env,
         )
         duration_ms = int((time.monotonic() - started) * 1000)
 

@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 
@@ -6,19 +7,23 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTextEdit, QLineEdit, QTabWidget,
     QListWidget, QListWidgetItem, QMessageBox, QFileDialog, QComboBox, QInputDialog,
-    QSplitter, QProgressBar
+    QSplitter, QProgressBar, QTreeWidget, QTreeWidgetItem
 )
 
 from app.agents.agent_panel import AgentPanel
+from app.agents.permissions import AgentPermissions
+from app.agents.tools import AgentTools
 from app.core.conversations import ConversationManager
 from app.core.router import AIRouter
 from app.core.settings import PATHS, load_json as load_config_json
 from app.providers.provider_manager import ProviderManager
+from app.ui.code_editor import CodeEditor
+from app.ui.markdown_renderer import extract_code_blocks, markdown_to_html
 from app.ui.theme import MINATO_DARK_THEME
 from app.workspace.manager import WorkspaceManager
 from app.workspace.rollback import RollbackManager
@@ -62,7 +67,9 @@ def _load_providers():
 providers = _load_providers()
 
 
-class AIWorker(QThread):
+class AIStreamWorker(QThread):
+    started_stream = Signal(int, str, str)
+    chunk_received = Signal(int, str)
     finished_response = Signal(int, str, str, str)
     failed = Signal(int, str)
 
@@ -75,19 +82,14 @@ class AIWorker(QThread):
     def run(self):
         try:
             router = AIRouter()
-
-            result = router.ask(
-                self.messages,
-                preferred=self.provider
-            )
-
-            self.finished_response.emit(
-                self.conversation_id,
-                result["response"],
-                result["provider"],
-                result.get("model", "")
-            )
-
+            for event in router.ask_stream(self.messages, preferred=self.provider):
+                etype = event.get("event")
+                if etype == "start":
+                    self.started_stream.emit(self.conversation_id, event.get("provider", ""), event.get("model", ""))
+                elif etype == "chunk":
+                    self.chunk_received.emit(self.conversation_id, event.get("delta", ""))
+                elif etype == "done":
+                    self.finished_response.emit(self.conversation_id, event.get("response", ""), event.get("provider", ""), event.get("model", ""))
         except Exception as error:
             self.failed.emit(self.conversation_id, str(error))
 
@@ -105,6 +107,10 @@ class MainWindow(QMainWindow):
         self.router = AIRouter()
         self.current_file = None
         self.worker = None
+        self._chat_html_blocks = []
+        self._streaming_buffer = []
+        self._streaming_header = ""
+        self.last_code_block = ""
 
         self.setStyleSheet(MINATO_DARK_THEME)
 
@@ -222,8 +228,15 @@ class MainWindow(QMainWindow):
             "font-weight:bold;color:#a78bfa;"
         )
 
+        self.attach_file_button = QPushButton("ADJUNTAR @ARCHIVO")
+        self.attach_file_button.clicked.connect(self.attach_workspace_file)
+        self.copy_code_button = QPushButton("COPIAR ÚLTIMO CÓDIGO")
+        self.copy_code_button.setEnabled(False)
+        self.copy_code_button.clicked.connect(self.copy_last_code_block)
         top.addWidget(self.conversation_title_label)
         top.addStretch()
+        top.addWidget(self.attach_file_button)
+        top.addWidget(self.copy_code_button)
         top.addWidget(QLabel("Proveedor:"))
         top.addWidget(self.provider_combo)
 
@@ -234,7 +247,7 @@ class MainWindow(QMainWindow):
         chat_area.addWidget(self.chat_display)
 
         self.input = QTextEdit()
-        self.input.setPlaceholderText("Escribe tu mensaje...")
+        self.input.setPlaceholderText("Escribe tu mensaje... Usa @ruta/archivo.py para adjuntar contexto (Ctrl+Enter para enviar)")
         self.input.setMaximumHeight(110)
         chat_area.addWidget(self.input)
 
@@ -277,6 +290,8 @@ class MainWindow(QMainWindow):
         self.new_conv_button.setEnabled(enabled)
         self.rename_conv_button.setEnabled(enabled)
         self.delete_conv_button.setEnabled(enabled)
+        if hasattr(self, "attach_file_button"):
+            self.attach_file_button.setEnabled(enabled)
 
     def refresh_conversation_list(self, select_id=None):
         self.conversation_list.blockSignals(True)
@@ -314,15 +329,17 @@ class MainWindow(QMainWindow):
 
         self.current_conversation_id = conv["id"]
         self.conversation_title_label.setText(conv["title"])
-        self.chat_display.clear()
-
+        self._chat_html_blocks = []
+        self.last_code_block = ""
         for msg in self.conversations.get_messages(self.current_conversation_id):
-            self.display_message(
-                msg["role"],
-                msg["content"],
-                msg.get("provider", ""),
-                msg.get("model", "")
-            )
+            self._chat_html_blocks.append(self._format_message_block(msg["role"], msg["content"], msg.get("provider", ""), msg.get("model", "")))
+            if msg["role"] == "assistant":
+                blocks = extract_code_blocks(msg["content"])
+                if blocks:
+                    self.last_code_block = blocks[-1]["code"]
+        if hasattr(self, "copy_code_button"):
+            self.copy_code_button.setEnabled(bool(self.last_code_block))
+        self._render_chat_blocks()
 
     def create_conversation(self):
         if self.worker and self.worker.isRunning():
@@ -380,23 +397,75 @@ class MainWindow(QMainWindow):
         self.refresh_conversation_list(select_id=next_id)
         self.load_conversation(next_id)
 
-    def display_message(self, role, content, provider="", model=""):
+    def _render_chat_blocks(self, extra_html=""):
+        full_html = "".join(self._chat_html_blocks) + extra_html
+        self.chat_display.setHtml(f'<div style="font-family:sans-serif;color:#e2e8f0;">{full_html}</div>')
+        cursor = self.chat_display.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.chat_display.setTextCursor(cursor)
+
+    def _format_message_block(self, role, content, provider="", model=""):
         name = "TÚ" if role == "user" else "MINATO AI"
         color = "#00bfff" if role == "user" else "#a78bfa"
-
         meta = ""
         if role == "assistant" and (provider or model):
             details = self._escape_html(provider)
             if model:
                 details = f"{details} ({self._escape_html(model)})" if details else self._escape_html(model)
             meta = f' <span style="color:#7dd3fc;font-size:11px;">· {details}</span>'
+        body = markdown_to_html(content) if role == "assistant" else self._escape_html(content).replace("\n", "<br>")
+        return f'<div style="margin-bottom:8px;"><p style="color:{color};margin:4px 0;"><b>{name}</b>{meta}</p><div>{body}</div><hr style="border:0;border-top:1px solid #233056;"></div>'
 
-        safe = self._escape_html(content).replace("\n", "<br>")
+    def display_message(self, role, content, provider="", model=""):
+        self._chat_html_blocks.append(self._format_message_block(role, content, provider, model))
+        if role == "assistant":
+            blocks = extract_code_blocks(content)
+            if blocks:
+                self.last_code_block = blocks[-1]["code"]
+                if hasattr(self, "copy_code_button"):
+                    self.copy_code_button.setEnabled(True)
+        self._render_chat_blocks()
 
-        self.chat_display.append(
-            f'<p style="color:{color};"><b>{name}</b>{meta}</p>'
-            f'<p>{safe}</p><hr>'
-        )
+    def attach_workspace_file(self):
+        base = self.workspace_manager.get_active_path()
+        if not base:
+            QMessageBox.warning(self, "MINATO AI", "Autoriza primero una carpeta en WORKSPACE.")
+            return
+        files = [item["path"] for item in self.workspace_manager.list_files(workspace_path=base, max_files=300)]
+        if not files:
+            QMessageBox.information(self, "MINATO AI", "No se encontraron archivos en el proyecto.")
+            return
+        selected, ok = QInputDialog.getItem(self, "Adjuntar archivo al chat", "Selecciona un archivo para @:", files, 0, False)
+        if ok and selected:
+            self.input.textCursor().insertText(f"@{selected} ")
+            self.input.setFocus()
+
+    def copy_last_code_block(self):
+        if not self.last_code_block:
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.last_code_block)
+            self.statusBar().showMessage("Último bloque de código copiado al portapapeles.", 4000)
+
+    def _resolve_at_mentions(self, text):
+        base = self.workspace_manager.get_active_path()
+        if not base:
+            return []
+        refs, seen = [], set()
+        for match in re.finditer(r"@([A-Za-z0-9_./\\-]+)", text):
+            rel = match.group(1).strip()
+            if not rel or rel in seen:
+                continue
+            seen.add(rel)
+            try:
+                content = self.workspace_manager.read_file(rel, workspace_path=base)
+            except Exception:
+                continue
+            if len(content) > 40_000:
+                content = content[:40_000] + "\n... [truncado]"
+            refs.append((rel, content))
+        return refs
 
     def send_message(self):
         text = self.input.toPlainText().strip()
@@ -425,6 +494,7 @@ class MainWindow(QMainWindow):
 
         conv_id = self.current_conversation_id
         previous_context = self.conversations.get_context_messages(conv_id, limit=20)
+        attached_files = self._resolve_at_mentions(text)
 
         self.input.clear()
         self.display_message("user", text)
@@ -449,36 +519,45 @@ class MainWindow(QMainWindow):
             }
         ]
 
-        # Contexto exclusivo de esta conversación (sin duplicar el mensaje actual).
+        prompt_content = text
+        if attached_files:
+            sections = [f"--- ARCHIVO ADJUNTO: {rel} ---\n{c}" for rel, c in attached_files]
+            prompt_content = text + "\n\nARCHIVOS DE CONTEXTO DEL PROYECTO:\n" + "\n\n".join(sections)
         messages.extend(previous_context)
-        messages.append({
-            "role": "user",
-            "content": text
-        })
+        messages.append({"role": "user", "content": prompt_content})
 
-        self.worker = AIWorker(conv_id, preferred, messages)
-
-        self.worker.finished_response.connect(
-            self.on_response
-        )
-
-        self.worker.failed.connect(
-            self.on_error
-        )
-
+        self._streaming_buffer = []
+        self._streaming_header = ""
+        self.worker = AIStreamWorker(conv_id, preferred, messages)
+        self.worker.started_stream.connect(self.on_stream_started)
+        self.worker.chunk_received.connect(self.on_stream_chunk)
+        self.worker.finished_response.connect(self.on_response)
+        self.worker.failed.connect(self.on_error)
         self._set_chat_busy(True)
         self.worker.start()
 
-    def on_response(self, conversation_id, response, provider, model):
-        self.conversations.add_message(
-            conversation_id,
-            "assistant",
-            response,
-            provider,
-            model
-        )
+    def on_stream_started(self, conversation_id, provider, model):
+        if conversation_id != self.current_conversation_id:
+            return
+        self._streaming_buffer = []
+        details = self._escape_html(provider)
+        if model:
+            details = f"{details} ({self._escape_html(model)})" if details else self._escape_html(model)
+        self._streaming_header = f'<p style="color:#a78bfa;margin:4px 0;"><b>MINATO AI</b> <span style="color:#7dd3fc;font-size:11px;">· {details} · escribiendo...</span></p>'
+        self._render_chat_blocks(extra_html=self._streaming_header)
 
+    def on_stream_chunk(self, conversation_id, delta):
+        if conversation_id != self.current_conversation_id:
+            return
+        self._streaming_buffer.append(delta)
+        rendered = markdown_to_html("".join(self._streaming_buffer))
+        self._render_chat_blocks(extra_html=f"<div>{self._streaming_header}<div>{rendered}</div></div>")
+
+    def on_response(self, conversation_id, response, provider, model):
+        self.conversations.add_message(conversation_id, "assistant", response, provider, model)
         if conversation_id == self.current_conversation_id:
+            self._streaming_buffer = []
+            self._streaming_header = ""
             self.display_message("assistant", response, provider, model)
 
         self.refresh_conversation_list(select_id=self.current_conversation_id)
@@ -491,6 +570,10 @@ class MainWindow(QMainWindow):
         )
 
     def on_error(self, conversation_id, error):
+        self._streaming_buffer = []
+        self._streaming_header = ""
+        if conversation_id == self.current_conversation_id:
+            self._render_chat_blocks()
         QMessageBox.warning(
             self,
             "MINATO AI - ERROR",
@@ -572,23 +655,39 @@ class MainWindow(QMainWindow):
         self.file_filter.textChanged.connect(self.refresh_files)
         left.addWidget(self.file_filter)
 
-        self.file_list = QListWidget()
-        self.file_list.itemDoubleClicked.connect(self.open_file)
-        left.addWidget(self.file_list)
+        self.file_tree = QTreeWidget()
+        self.file_tree.setHeaderHidden(True)
+        self.file_tree.itemDoubleClicked.connect(self.open_file)
+        left.addWidget(self.file_tree)
 
         new_file_btn = QPushButton("NUEVO ARCHIVO")
         new_file_btn.clicked.connect(self.create_workspace_file)
         left.addWidget(new_file_btn)
 
+        git_row = QHBoxLayout()
+        git_status_btn = QPushButton("GIT STATUS")
+        git_status_btn.clicked.connect(lambda: self.run_workspace_git("git status"))
+        git_diff_btn = QPushButton("GIT DIFF")
+        git_diff_btn.clicked.connect(lambda: self.run_workspace_git("git diff"))
+        git_row.addWidget(git_status_btn)
+        git_row.addWidget(git_diff_btn)
+        left.addLayout(git_row)
+
         right_widget = QWidget()
         right = QVBoxLayout(right_widget)
 
+        editor_header = QHBoxLayout()
         self.current_file_label = QLabel("Sin archivo abierto")
         self.current_file_label.setStyleSheet("font-weight:bold;color:#7dd3fc;")
-        right.addWidget(self.current_file_label)
+        editor_header.addWidget(self.current_file_label)
+        editor_header.addStretch()
+        send_to_chat_btn = QPushButton("ENVIAR SELECCIÓN AL CHAT")
+        send_to_chat_btn.clicked.connect(self.send_editor_selection_to_chat)
+        editor_header.addWidget(send_to_chat_btn)
+        right.addLayout(editor_header)
 
-        self.editor = QTextEdit()
-        self.editor.setPlaceholderText("Selecciona un archivo...")
+        self.editor = CodeEditor()
+        self.editor.setPlaceholderText("Selecciona un archivo en el árbol del proyecto...")
         right.addWidget(self.editor, 3)
 
         save = QPushButton("GUARDAR CAMBIOS")
@@ -612,6 +711,31 @@ class MainWindow(QMainWindow):
         self.refresh_projects_combo()
         self.refresh_files()
         self.refresh_operations()
+
+    def run_workspace_git(self, cmd):
+        base = self.workspace_manager.get_active_path()
+        if not base:
+            QMessageBox.warning(self, "Git", "Autoriza primero una carpeta.")
+            return
+        try:
+            tools = AgentTools(base, AgentPermissions(read=True, write=False, execute=True))
+            result = tools.run_command(cmd, approved=True, timeout=15)
+            out = (result.get("stdout") or result.get("stderr") or "(sin cambios)").strip()
+            QMessageBox.information(self, cmd, out[:3500])
+        except Exception as error:
+            QMessageBox.warning(self, "Git", str(error))
+
+    def send_editor_selection_to_chat(self):
+        snippet = self.editor.selected_or_all_text().strip()
+        if not snippet:
+            QMessageBox.information(self, "MINATO", "El editor está vacío.")
+            return
+        file_ref = self.current_file or "fragmento"
+        block = f"Archivo `{file_ref}`:\n```python\n{snippet}\n```\n"
+        existing = self.input.toPlainText().strip()
+        self.input.setPlainText((existing + "\n\n" + block) if existing else block)
+        self.tabs.setCurrentIndex(0)
+        self.input.setFocus()
 
     def refresh_projects_combo(self):
         if not hasattr(self, "project_combo"):
@@ -703,21 +827,45 @@ class MainWindow(QMainWindow):
             self.operations_list.addItem(line)
 
     def refresh_files(self):
-        self.file_list.clear()
-
+        self.file_tree.clear()
         base = self.workspace_manager.get_active_path()
         if not base or not Path(base).is_dir():
             return
-
         query = self.file_filter.text() if hasattr(self, "file_filter") else ""
         try:
-            for item in self.workspace_manager.list_files(query=query, workspace_path=base):
-                self.file_list.addItem(item["path"])
+            entries = self.workspace_manager.list_files(query=query, workspace_path=base)
         except Exception as error:
             QMessageBox.warning(self, "Workspace", str(error))
+            return
+        dir_nodes = {}
+        for item in entries:
+            rel_path = item["path"]
+            parts = Path(rel_path).parts
+            parent = None
+            for idx in range(len(parts) - 1):
+                key = "/".join(parts[:idx + 1])
+                if key not in dir_nodes:
+                    node = QTreeWidgetItem([f"📁 {parts[idx]}"])
+                    node.setData(0, Qt.ItemDataRole.UserRole, None)
+                    if parent is None:
+                        self.file_tree.addTopLevelItem(node)
+                    else:
+                        parent.addChild(node)
+                    dir_nodes[key] = node
+                parent = dir_nodes[key]
+            leaf = QTreeWidgetItem([parts[-1]])
+            leaf.setData(0, Qt.ItemDataRole.UserRole, rel_path)
+            if parent is None:
+                self.file_tree.addTopLevelItem(leaf)
+            else:
+                parent.addChild(leaf)
+        if query.strip():
+            self.file_tree.expandAll()
 
-    def open_file(self, item):
-        rel = item.text()
+    def open_file(self, item, _column=0):
+        rel = item.data(0, Qt.ItemDataRole.UserRole)
+        if not rel:
+            return
         try:
             content = self.workspace_manager.read_file(rel, workspace_path=self.workspace_manager.get_active_path())
         except Exception as error:

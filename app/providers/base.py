@@ -10,3 +10,8 @@ class BaseProvider(ABC):
     @abstractmethod
     def chat(self, messages):
         pass
+
+    def chat_stream(self, messages):
+        text = self.chat(messages)
+        if text:
+            yield text

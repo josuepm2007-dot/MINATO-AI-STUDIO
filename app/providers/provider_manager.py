@@ -1,7 +1,4 @@
 import json
-import urllib.error
-import urllib.request
-from urllib.parse import urlparse
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -11,6 +8,10 @@ from PySide6.QtWidgets import (
     QCheckBox, QSpinBox, QMessageBox, QFormLayout
 )
 
+from app.core.secrets import SecretStore
+from app.providers.factory import ProviderFactory
+from app.providers.url_utils import is_local_loopback_url, validate_endpoint_url
+
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_FILE = ROOT / "config" / "providers.json"
 
@@ -19,51 +20,17 @@ class ProviderTestWorker(QThread):
     completed = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, config):
+    def __init__(self, name, config):
         super().__init__()
+        self.name = name
         self.config = config
 
     def run(self):
         try:
-            key = self.config["key"].strip()
-            url = self.config["url"].strip()
-            model = self.config["model"].strip()
-
-            if not all((key, url, model)):
-                raise ValueError("Completa API Key, endpoint y modelo.")
-
-            parsed = urlparse(url)
-            if parsed.scheme != "https" or not parsed.netloc:
-                raise ValueError("El endpoint debe utilizar HTTPS válido.")
-
-            payload = {
-                "model": model,
-                "messages": [
-                    {"role": "user", "content": "Responde solamente: OK"}
-                ],
-                "max_tokens": 10
-            }
-
-            request = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {key}"
-                },
-                method="POST"
-            )
-
-            with urllib.request.urlopen(request, timeout=30) as response:
-                result = json.loads(response.read().decode("utf-8"))
-
-            answer = result["choices"][0]["message"]["content"]
+            validate_endpoint_url(self.config.get("url", ""))
+            client = ProviderFactory.create(self.name or "custom", self.config)
+            answer = client.chat([{"role": "user", "content": "Responde solamente: OK"}])
             self.completed.emit(f"Conexión correcta.\nRespuesta: {answer}")
-
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode(errors="replace")
-            self.failed.emit(f"HTTP {error.code}: {detail[:1000]}")
-
         except Exception as error:
             self.failed.emit(str(error))
 
@@ -73,27 +40,47 @@ class ProviderManager(QWidget):
 
     PRESETS = {
         "OpenAI": {
+            "type": "openai_compatible",
             "url": "https://api.openai.com/v1/chat/completions",
-            "model": "gpt-4o-mini"
+            "model": "gpt-4o-mini",
         },
         "DeepSeek": {
+            "type": "openai_compatible",
             "url": "https://api.deepseek.com/chat/completions",
-            "model": "deepseek-chat"
+            "model": "deepseek-chat",
         },
         "Groq": {
+            "type": "openai_compatible",
             "url": "https://api.groq.com/openai/v1/chat/completions",
-            "model": "llama-3.3-70b-versatile"
+            "model": "llama-3.3-70b-versatile",
         },
         "OpenRouter": {
+            "type": "openai_compatible",
             "url": "https://openrouter.ai/api/v1/chat/completions",
-            "model": "openai/gpt-4o-mini"
-        }
+            "model": "openai/gpt-4o-mini",
+        },
+        "Gemini": {
+            "type": "gemini",
+            "url": "https://generativelanguage.googleapis.com/v1beta",
+            "model": "gemini-2.5-flash",
+        },
+        "Anthropic": {
+            "type": "anthropic",
+            "url": "https://api.anthropic.com/v1/messages",
+            "model": "claude-3-7-sonnet-latest",
+        },
+        "Ollama": {
+            "type": "ollama",
+            "url": "http://127.0.0.1:11434/api/chat",
+            "model": "qwen2.5-coder:7b",
+        },
     }
 
-    def __init__(self, providers):
+    def __init__(self, providers, secret_store=None):
         super().__init__()
 
         self.providers = providers
+        self.secret_store = secret_store or SecretStore()
         self.worker = None
         self.current_name = None
 
@@ -103,7 +90,18 @@ class ProviderManager(QWidget):
     def build_ui(self):
         root = QVBoxLayout(self)
 
-        root.addWidget(QLabel("GESTIÓN DE PROVEEDORES IA"))
+        root.addWidget(QLabel("GESTIÓN DE PROVEEDORES IA (MULTI-API & LOCAL)"))
+
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("Plantilla rápida:"))
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItems(list(self.PRESETS.keys()))
+        preset_row.addWidget(self.preset_combo)
+        self.apply_preset_btn = QPushButton("CARGAR PLANTILLA")
+        self.apply_preset_btn.clicked.connect(self.apply_preset)
+        preset_row.addWidget(self.apply_preset_btn)
+        preset_row.addStretch()
+        root.addLayout(preset_row)
 
         self.provider_list = QListWidget()
         self.provider_list.currentTextChanged.connect(self.load_provider)
@@ -112,14 +110,17 @@ class ProviderManager(QWidget):
         form = QFormLayout()
 
         self.name_input = QLineEdit()
-        self.name_input.setPlaceholderText("Nombre del proveedor")
+        self.name_input.setPlaceholderText("Nombre del proveedor (ej. Gemini, Anthropic, Ollama)")
+
+        self.type_combo = QComboBox()
+        self.type_combo.addItems(["auto", "openai_compatible", "gemini", "anthropic", "ollama"])
 
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_input.setPlaceholderText("API Key")
+        self.key_input.setPlaceholderText("API Key (no necesaria en Ollama local)")
 
         self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("Endpoint compatible")
+        self.url_input.setPlaceholderText("Endpoint HTTPS o http://127.0.0.1:11434/api/chat")
 
         self.model_input = QLineEdit()
         self.model_input.setPlaceholderText("Identificador exacto del modelo")
@@ -135,6 +136,7 @@ class ProviderManager(QWidget):
         )
 
         form.addRow("Nombre:", self.name_input)
+        form.addRow("Adaptador:", self.type_combo)
         form.addRow("API Key:", self.key_input)
         form.addRow("Endpoint:", self.url_input)
         form.addRow("Modelo:", self.model_input)
@@ -146,6 +148,7 @@ class ProviderManager(QWidget):
         buttons = QHBoxLayout()
 
         self.save_button = QPushButton("GUARDAR")
+        self.save_button.setObjectName("primaryButton")
         self.save_button.clicked.connect(self.save_provider)
 
         self.new_button = QPushButton("NUEVO")
@@ -164,8 +167,28 @@ class ProviderManager(QWidget):
 
         root.addLayout(buttons)
 
-        self.status = QLabel("GESTOR DE PROVEEDORES LISTO")
+        vault_mode = (
+            "Llavero del sistema (KWallet / SecretService)"
+            if self.secret_store.is_available()
+            else "Archivo config/providers.json (permisos 0600)"
+        )
+        self.status = QLabel(f"GESTOR LISTO · Almacén de claves: {vault_mode}")
         root.addWidget(self.status)
+
+    def apply_preset(self):
+        preset_name = self.preset_combo.currentText()
+        preset = self.PRESETS.get(preset_name)
+        if not preset:
+            return
+        self.current_name = None
+        self.provider_list.clearSelection()
+        self.name_input.setText(preset_name)
+        self.type_combo.setCurrentText(preset.get("type", "auto"))
+        self.url_input.setText(preset.get("url", ""))
+        self.model_input.setText(preset.get("model", ""))
+        self.key_input.clear()
+        self.enabled_input.setChecked(True)
+        self.status.setText(f"PLANTILLA CARGADA: {preset_name}")
 
     def refresh_list(self, select=None):
         self.provider_list.blockSignals(True)
@@ -203,7 +226,8 @@ class ProviderManager(QWidget):
         config = self.providers[name]
 
         self.name_input.setText(name)
-        self.key_input.setText(config.get("key", ""))
+        self.type_combo.setCurrentText(config.get("type", "auto"))
+        self.key_input.setText(self.secret_store.get_api_key(name, fallback=config.get("key", "")))
         self.url_input.setText(config.get("url", ""))
         self.model_input.setText(config.get("model", ""))
         self.enabled_input.setChecked(config.get("enabled", True))
@@ -213,6 +237,7 @@ class ProviderManager(QWidget):
         self.current_name = None
         self.provider_list.clearSelection()
         self.name_input.clear()
+        self.type_combo.setCurrentText("auto")
         self.key_input.clear()
         self.url_input.clear()
         self.model_input.clear()
@@ -235,20 +260,18 @@ class ProviderManager(QWidget):
 
     def save_provider(self):
         name = self.name_input.text().strip()
+        ptype = self.type_combo.currentText()
         key = self.key_input.text().strip()
         url = self.url_input.text().strip()
         model = self.model_input.text().strip()
 
         if not all((name, url, model)):
-            QMessageBox.warning(
-                self, "MINATO", "Nombre, endpoint y modelo son obligatorios."
-            )
+            QMessageBox.warning(self, "MINATO", "Nombre, endpoint y modelo son obligatorios.")
             return
-
-        if not url.startswith("https://"):
-            QMessageBox.warning(
-                self, "MINATO", "El endpoint debe utilizar HTTPS."
-            )
+        try:
+            validate_endpoint_url(url)
+        except ValueError as error:
+            QMessageBox.warning(self, "MINATO", str(error))
             return
 
         old_name = self.current_name
@@ -261,15 +284,19 @@ class ProviderManager(QWidget):
 
         previous = self.providers.get(old_name, {}) if old_name else {}
 
-        self.providers.pop(old_name, None) if old_name and old_name != name else None
-
+        if old_name and old_name != name:
+            self.providers.pop(old_name, None)
+            self.secret_store.delete_api_key(old_name)
+        stored_in_keyring = self.secret_store.set_api_key(name, key)
         self.providers[name] = {
-            "key": key,
+            "type": ptype,
+            "key": "" if stored_in_keyring else key,
+            "key_in_keyring": bool(stored_in_keyring and key),
             "url": url,
             "model": model,
             "enabled": self.enabled_input.isChecked(),
             "priority": self.priority_input.value(),
-            "compatible": True
+            "compatible": True,
         }
 
         try:
@@ -303,35 +330,36 @@ class ProviderManager(QWidget):
             return
 
         self.providers.pop(name, None)
+        self.secret_store.delete_api_key(name)
         self.save_config()
         self.current_name = None
         self.refresh_list()
         self.status.setText("PROVEEDOR ELIMINADO")
 
     def test_provider(self):
+        name = self.name_input.text().strip() or "custom"
         config = {
+            "type": self.type_combo.currentText(),
             "key": self.key_input.text().strip(),
             "url": self.url_input.text().strip(),
-            "model": self.model_input.text().strip()
+            "model": self.model_input.text().strip(),
+            "compatible": True,
         }
-
-        if not all(config.values()):
-            QMessageBox.warning(
-                self, "MINATO", "Completa API Key, endpoint y modelo."
-            )
+        if not config["url"] or not config["model"]:
+            QMessageBox.warning(self, "MINATO", "Completa endpoint y modelo.")
             return
-
-        parsed = urlparse(config["url"])
-        if parsed.scheme != "https" or not parsed.netloc:
-            QMessageBox.warning(
-                self, "MINATO", "El endpoint debe utilizar HTTPS válido."
-            )
+        try:
+            validate_endpoint_url(config["url"])
+        except ValueError as error:
+            QMessageBox.warning(self, "MINATO", str(error))
             return
-
+        resolved_type = ProviderFactory.resolve_provider_type(name, config)
+        if resolved_type != "ollama" and not is_local_loopback_url(config["url"]) and not config["key"]:
+            QMessageBox.warning(self, "MINATO", "Completa la API Key para proveedores remotos.")
+            return
         self.test_button.setEnabled(False)
         self.status.setText("PROBANDO CONEXIÓN...")
-
-        self.worker = ProviderTestWorker(config)
+        self.worker = ProviderTestWorker(name, config)
         self.worker.completed.connect(self.test_success)
         self.worker.failed.connect(self.test_failed)
         self.worker.finished.connect(

@@ -68,7 +68,7 @@ QPushButton#dangerButton:hover {
     background-color: #4c223b;
     border-color: #fb7185;
 }
-QTextEdit, QLineEdit, QListWidget, QComboBox, QSpinBox {
+QTextEdit, QPlainTextEdit, QLineEdit, QListWidget, QTreeWidget, QComboBox, QSpinBox {
     background-color: #131726;
     color: #eef2ff;
     border: 1px solid #2b3354;
@@ -76,14 +76,14 @@ QTextEdit, QLineEdit, QListWidget, QComboBox, QSpinBox {
     padding: 8px;
     selection-background-color: #6d4aff;
 }
-QTextEdit:focus, QLineEdit:focus, QComboBox:focus, QListWidget:focus {
+QTextEdit:focus, QPlainTextEdit:focus, QLineEdit:focus, QComboBox:focus, QListWidget:focus, QTreeWidget:focus {
     border-color: #38bdf8;
 }
-QListWidget::item {
+QListWidget::item, QTreeWidget::item {
     padding: 6px 8px;
     border-radius: 5px;
 }
-QListWidget::item:selected {
+QListWidget::item:selected, QTreeWidget::item:selected {
     background-color: #4c3a9e;
     color: #ffffff;
 }

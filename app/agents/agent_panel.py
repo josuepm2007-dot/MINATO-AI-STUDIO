@@ -23,6 +23,7 @@ class AgentPanel(QWidget):
         self.worker = None
         self.agent = None
         self.pending_change = None
+        self.proposed_changes = []
         self.last_tool_output = ""
 
         self.build_ui()
@@ -53,6 +54,11 @@ class AgentPanel(QWidget):
         self.diagnose_button = QPushButton("DIAGNOSTICAR Y CORREGIR")
         self.diagnose_button.clicked.connect(self.diagnose_and_fix)
         action_buttons.addWidget(self.diagnose_button)
+
+        self.autonomous_button = QPushButton("CICLO AUTÓNOMO (TEST → FIX)")
+        self.autonomous_button.setObjectName("primaryButton")
+        self.autonomous_button.clicked.connect(self.run_autonomous_cycle)
+        action_buttons.addWidget(self.autonomous_button)
 
         layout.addLayout(action_buttons)
 
@@ -94,7 +100,15 @@ class AgentPanel(QWidget):
         self.tool_output.setPlaceholderText("Salida de terminal controlada y pruebas...")
         layout.addWidget(self.tool_output)
 
-        layout.addWidget(QLabel("PROPUESTAS GENERADAS POR EL AGENTE"))
+        proposals_header = QHBoxLayout()
+        proposals_header.addWidget(QLabel("PROPUESTAS GENERADAS POR EL AGENTE"))
+        proposals_header.addStretch()
+        self.apply_all_button = QPushButton("APROBAR Y APLICAR TODO")
+        self.apply_all_button.setObjectName("primaryButton")
+        self.apply_all_button.setEnabled(False)
+        self.apply_all_button.clicked.connect(self.apply_all_proposals)
+        proposals_header.addWidget(self.apply_all_button)
+        layout.addLayout(proposals_header)
 
         self.proposals_list = QListWidget()
         self.proposals_list.setMaximumHeight(95)
@@ -168,6 +182,7 @@ class AgentPanel(QWidget):
         self.run_button.setEnabled(enabled)
         self.propose_button.setEnabled(enabled)
         self.diagnose_button.setEnabled(enabled)
+        self.autonomous_button.setEnabled(enabled)
         self.exec_button.setEnabled(enabled)
         self.tests_button.setEnabled(enabled)
         self.install_button.setEnabled(enabled)
@@ -192,12 +207,20 @@ class AgentPanel(QWidget):
 
         if mode == "propose":
             self.proposals_list.clear()
+            self.proposed_changes = []
+            self.apply_all_button.setEnabled(False)
             self.output.setPlainText("Generando propuesta de cambios...")
             self.status.setText("PROPONIENDO CAMBIOS...")
         elif mode == "diagnose":
             self.proposals_list.clear()
+            self.proposed_changes = []
+            self.apply_all_button.setEnabled(False)
             self.output.setPlainText("Diagnosticando errores y preparando corrección...")
             self.status.setText("DIAGNOSTICANDO...")
+        elif mode == "autonomous":
+            self.output.setPlainText("Ejecutando ciclo autónomo controlado (pruebas + parches)...")
+            self.tool_output.setPlainText("Ciclo autónomo en ejecución...")
+            self.status.setText("CICLO AUTÓNOMO EN CURSO...")
         elif mode in ("run_tests", "run_command", "install_package"):
             self.tool_output.setPlainText("Ejecutando en entorno controlado...")
             self.status.setText("EJECUTANDO HERRAMIENTA...")
@@ -217,6 +240,7 @@ class AgentPanel(QWidget):
         self.worker.completed.connect(self.on_completed)
         self.worker.proposed.connect(self.on_proposed)
         self.worker.tool_finished.connect(self.on_tool_finished)
+        self.worker.autonomous_finished.connect(self.on_autonomous_finished)
         self.worker.failed.connect(self.on_failed)
         self.worker.finished.connect(lambda: self._set_busy(False))
 
@@ -254,6 +278,20 @@ class AgentPanel(QWidget):
         )
         if answer == QMessageBox.Yes:
             self._start_worker("run_tests", approved=True)
+
+    def run_autonomous_cycle(self):
+        if not self.workspace_getter():
+            QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
+            return
+        answer = QMessageBox.warning(
+            self,
+            "Autorizar ciclo autónomo",
+            "El agente podrá:\n1. Proponer y aplicar parches atómicos (con backup previo).\n2. Ejecutar la suite de pruebas en entorno controlado.\n3. Reintentar correcciones hasta que pasen (máx. 2 iteraciones).\n\n¿Autorizar este ciclo controlado?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start_worker("autonomous", payload={"max_iterations": 2}, approved=True)
 
     def run_controlled_command(self):
         workspace = self.workspace_getter()
@@ -345,6 +383,24 @@ class AgentPanel(QWidget):
         self.tool_output.setPlainText(text)
         self.status.setText("HERRAMIENTA OK" if result.get("ok") else f"ERROR EN COMANDO (rc={rc})")
 
+    def on_autonomous_finished(self, result):
+        steps = result.get("steps", [])
+        applied = result.get("applied", [])
+        tests = result.get("final_tests", {})
+        lines = [f"CICLO AUTÓNOMO FINALIZADO · TESTS: {'OK' if result.get('ok') else 'CON ERRORES'}"]
+        lines.extend(f"- {step}" for step in steps)
+        if applied:
+            lines.append(f"\nArchivos modificados/creados ({len(applied)}):")
+            lines.extend(f"  * {item.get('modified')} (backup: {item.get('backup')})" for item in applied)
+        self.output.setPlainText("\n".join(lines))
+        test_text = "\n".join(p for p in (tests.get("stdout", "").strip(), tests.get("stderr", "").strip()) if p)
+        if test_text:
+            self.last_tool_output = test_text
+            self.tool_output.setPlainText(test_text)
+        self.status.setText("CICLO AUTÓNOMO OK" if result.get("ok") else "CICLO AUTÓNOMO INCOMPLETO")
+        if applied and self.on_workspace_changed:
+            self.on_workspace_changed()
+
     def on_completed(self, result):
         self.output.setPlainText(str(result))
         self.status.setText("ANÁLISIS COMPLETADO")
@@ -359,13 +415,14 @@ class AgentPanel(QWidget):
         lines = [f"{header} {summary}", ""]
 
         self.proposals_list.clear()
+        self.proposed_changes = list(changes)
         for item_data in changes:
             action = item_data.get("action", "modify").upper()
             path = item_data.get("path", "")
             reason = item_data.get("reason", "")
-            lines.append(f"- [{action}] {path}: {reason}")
-
-            item = QListWidgetItem(f"[{action}] {path}")
+            mode = item_data.get("mode", "full")
+            lines.append(f"- [{action} | {mode}] {path}: {reason}")
+            item = QListWidgetItem(f"[{action}] {path} ({mode})")
             item.setData(Qt.ItemDataRole.UserRole, item_data)
             self.proposals_list.addItem(item)
 
@@ -373,6 +430,7 @@ class AgentPanel(QWidget):
             lines.append("No se generaron cambios válidos sobre archivos del proyecto.")
 
         self.output.setPlainText("\n".join(lines))
+        self.apply_all_button.setEnabled(bool(changes))
         self.status.setText(f"PROPUESTAS LISTAS: {len(changes)}")
 
         if changes:
@@ -390,6 +448,35 @@ class AgentPanel(QWidget):
         self.file_path.setText(data.get("path", ""))
         self.new_content.setPlainText(data.get("content", ""))
         self.preview_change(action=data.get("action", "modify"))
+
+    def apply_all_proposals(self):
+        workspace = self.workspace_getter()
+        if not workspace or not self.proposed_changes:
+            return
+        paths_preview = "\n".join(f"- [{c.get('action', 'modify').upper()}] {c.get('path')}" for c in self.proposed_changes)
+        answer = QMessageBox.question(
+            self,
+            "AUTORIZACIÓN MULTI-ARCHIVO",
+            f"¿Aplicar los {len(self.proposed_changes)} cambios propuestos?\n\n{paths_preview}\n\nCada modificación creará un backup previo en backups/.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            agent = CodingAgent(workspace)
+            agent.permissions.grant("write")
+            results = agent.apply_all_changes(self.proposed_changes, approved=True)
+            QMessageBox.information(self, "MINATO", f"Se aplicaron correctamente {len(results)} archivo(s).")
+            self.proposed_changes = []
+            self.apply_all_button.setEnabled(False)
+            self.pending_change = None
+            self.apply_button.setEnabled(False)
+            self.status.setText(f"APLICADOS {len(results)} ARCHIVO(S)")
+            if self.on_workspace_changed:
+                self.on_workspace_changed()
+        except Exception as error:
+            QMessageBox.critical(self, "ERROR MULTI-ARCHIVO", str(error))
 
     def on_failed(self, error):
         self.output.setPlainText("ERROR:\n" + str(error))
