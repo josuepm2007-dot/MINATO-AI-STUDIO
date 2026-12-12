@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton,
-    QTextEdit, QMessageBox, QLineEdit
+    QTextEdit, QMessageBox, QLineEdit, QHBoxLayout
 )
 
 from app.agents.agent_worker import AgentWorker
@@ -14,43 +14,73 @@ class AgentPanel(QWidget):
 
         self.workspace_getter = workspace_getter
         self.provider_getter = provider_getter
+
         self.worker = None
+        self.agent = None
         self.pending_change = None
 
+        self.build_ui()
+
+    def build_ui(self):
         layout = QVBoxLayout(self)
 
         layout.addWidget(QLabel("MINATO CODING AGENT"))
 
         self.task = QTextEdit()
-        self.task.setPlaceholderText("Describe qué quieres analizar...")
-        self.task.setMaximumHeight(120)
+        self.task.setPlaceholderText(
+            "Describe qué quieres que el agente analice..."
+        )
+        self.task.setMaximumHeight(100)
         layout.addWidget(self.task)
-
-        self.output = QTextEdit()
-        self.output.setReadOnly(True)
-        layout.addWidget(self.output)
 
         self.run_button = QPushButton("ANALIZAR PROYECTO")
         self.run_button.clicked.connect(self.run_agent)
         layout.addWidget(self.run_button)
 
-        layout.addWidget(QLabel("REVISIÓN DE CAMBIOS"))
+        self.output = QTextEdit()
+        self.output.setReadOnly(True)
+        layout.addWidget(self.output)
+
+        layout.addWidget(QLabel("CAMBIOS DEL PROYECTO"))
 
         self.file_path = QLineEdit()
-        self.file_path.setPlaceholderText("Ruta relativa del archivo")
+        self.file_path.setPlaceholderText(
+            "Ruta relativa: app/main.py"
+        )
         layout.addWidget(self.file_path)
 
         self.new_content = QTextEdit()
-        self.new_content.setPlaceholderText("Nuevo contenido del archivo...")
+        self.new_content.setPlaceholderText(
+            "Introduce aquí el nuevo contenido completo..."
+        )
         layout.addWidget(self.new_content)
+
+        buttons = QHBoxLayout()
 
         self.preview_button = QPushButton("GENERAR DIFF")
         self.preview_button.clicked.connect(self.preview_change)
-        layout.addWidget(self.preview_button)
+        buttons.addWidget(self.preview_button)
+
+        self.apply_button = QPushButton("APROBAR Y APLICAR")
+        self.apply_button.setEnabled(False)
+        self.apply_button.clicked.connect(self.apply_change)
+        buttons.addWidget(self.apply_button)
+
+        layout.addLayout(buttons)
+
+        layout.addWidget(QLabel("VISTA PREVIA DE MODIFICACIONES"))
 
         self.diff_output = QTextEdit()
         self.diff_output.setReadOnly(True)
+        self.diff_output.setLineWrapMode(QTextEdit.NoWrap)
         layout.addWidget(self.diff_output)
+
+        self.status = QLabel("MINATO AI STUDIO | LISTO")
+        layout.addWidget(self.status)
+
+    # ---------------------------------
+    # ANALIZAR PROYECTO
+    # ---------------------------------
 
     def run_agent(self):
         workspace = self.workspace_getter()
@@ -67,9 +97,12 @@ class AgentPanel(QWidget):
 
         self.run_button.setEnabled(False)
         self.output.setPlainText("Analizando proyecto...")
+        self.status.setText("ANALIZANDO...")
 
         self.worker = AgentWorker(
-            workspace, task, self.provider_getter()
+            workspace,
+            task,
+            self.provider_getter()
         )
 
         self.worker.completed.connect(self.on_completed)
@@ -80,35 +113,128 @@ class AgentPanel(QWidget):
 
         self.worker.start()
 
+    def on_completed(self, result):
+        self.output.setPlainText(str(result))
+        self.status.setText("ANÁLISIS COMPLETADO")
+
+    def on_failed(self, error):
+        self.output.setPlainText("ERROR:\n" + str(error))
+        self.status.setText("ERROR")
+
+    # ---------------------------------
+    # PREPARAR MODIFICACIÓN
+    # ---------------------------------
+
     def preview_change(self):
         workspace = self.workspace_getter()
         relative_path = self.file_path.text().strip()
         content = self.new_content.toPlainText()
 
+        self.pending_change = None
+        self.agent = None
+        self.apply_button.setEnabled(False)
+        self.diff_output.clear()
+
         if not workspace or not relative_path:
             QMessageBox.warning(
-                self, "MINATO", "Selecciona un proyecto y un archivo."
+                self, "MINATO",
+                "Selecciona un proyecto y un archivo."
             )
             return
 
         try:
-            agent = CodingAgent(workspace)
+            self.agent = CodingAgent(workspace)
 
-            change = agent.prepare_change(relative_path, content)
-            diff = agent.preview_change(change)
+            change = self.agent.prepare_change(
+                relative_path,
+                content
+            )
+
+            diff = self.agent.preview_change(change)
+
+            if not diff:
+                self.diff_output.setPlainText(
+                    "No existen diferencias."
+                )
+                self.status.setText("SIN CAMBIOS")
+                self.pending_change = None
+                return
 
             self.pending_change = change
 
-            self.diff_output.setPlainText(
-                "".join(diff) if diff else "No hay diferencias."
-            )
+            self.diff_output.setPlainText("".join(diff))
+            self.apply_button.setEnabled(True)
+
+            self.status.setText("CAMBIOS PREPARADOS")
 
         except Exception as error:
+            self.agent = None
             self.pending_change = None
-            QMessageBox.critical(self, "MINATO", str(error))
 
-    def on_completed(self, result):
-        self.output.setPlainText(str(result))
+            QMessageBox.critical(
+                self, "ERROR AL GENERAR DIFF", str(error)
+            )
 
-    def on_failed(self, error):
-        self.output.setPlainText("ERROR:\n" + error)
+    # ---------------------------------
+    # APROBAR Y APLICAR
+    # ---------------------------------
+
+    def apply_change(self):
+        if not self.agent or not self.pending_change:
+            return
+
+        relative_path = self.pending_change["path"]
+
+        answer = QMessageBox.question(
+            self,
+            "AUTORIZACIÓN MINATO",
+            f"¿Deseas modificar este archivo?\n\n"
+            f"{relative_path}\n\n"
+            "Se creará una copia de seguridad antes de modificarlo.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+
+        if answer != QMessageBox.Yes:
+            return
+
+        self.apply_button.setEnabled(False)
+
+        try:
+            # El permiso de escritura se concede
+            # únicamente para esta operación.
+            self.agent.permissions.grant("write")
+
+            result = self.agent.apply_change(
+                self.pending_change,
+                approved=True
+            )
+
+            QMessageBox.information(
+                self,
+                "MINATO",
+                "Modificación aplicada correctamente.\n\n"
+                f"Archivo: {result['modified']}\n"
+                f"Backup: {result['backup']}"
+            )
+
+            self.status.setText("MODIFICACIÓN APLICADA")
+            self.diff_output.append(
+                "\n\n--- MODIFICACIÓN APLICADA ---"
+            )
+
+            self.pending_change = None
+            self.agent = None
+
+        except Exception as error:
+            QMessageBox.critical(
+                self, "ERROR AL APLICAR", str(error)
+            )
+
+            self.status.setText("MODIFICACIÓN RECHAZADA")
+
+            self.apply_button.setEnabled(
+                self.pending_change is not None
+            )
+
+
