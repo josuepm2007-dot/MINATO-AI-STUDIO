@@ -172,5 +172,40 @@ class TestUpgradesV2(unittest.TestCase):
             self.assertIn("return a + b", (ws / "calc.py").read_text(encoding="utf-8"))
 
 
+
+    def test_providers_send_custom_user_agent_and_format_403_detail(self):
+        import io
+        import urllib.error
+
+        captured_headers = []
+
+        def fake_urlopen(req, timeout=90):
+            captured_headers.append(dict(req.header_items()))
+            return _FakeResponse([json.dumps({"choices": [{"message": {"content": "OK"}}]})], content_type="application/json")
+
+        oai = OpenAICompatibleProvider("  k-test  ", "m", "https://api.groq.com/openai/v1/chat/completions")
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(oai.chat([{"role": "user", "content": "hi"}]), "OK")
+        ua = {k.lower(): v for k, v in captured_headers[0].items()}.get("user-agent", "")
+        self.assertIn("MINATO-AI-STUDIO", ua)
+        self.assertNotIn("Python-urllib", ua)
+
+        err = urllib.error.HTTPError(
+            "https://api.groq.com/openai/v1/chat/completions",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b'{"error":{"message":"Invalid API key or restricted IP"}}'),
+        )
+        with patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(PermissionError) as ctx:
+                oai.chat([{"role": "user", "content": "hi"}])
+        self.assertIn("HTTP 403", str(ctx.exception))
+        self.assertIn("Invalid API key or restricted IP", str(ctx.exception))
+
+        gem = GeminiProvider("k", "models/gemini-2.5-flash")
+        self.assertTrue(gem._endpoint(stream=False).endswith("/v1beta/models/gemini-2.5-flash:generateContent"))
+
+
 if __name__ == "__main__":
     unittest.main()

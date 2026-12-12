@@ -2,7 +2,7 @@ import json
 import urllib.error
 import urllib.request
 
-from app.providers.base import BaseProvider
+from app.providers.base import BaseProvider, DEFAULT_USER_AGENT, format_auth_error
 
 
 class GeminiProvider(BaseProvider):
@@ -25,7 +25,8 @@ class GeminiProvider(BaseProvider):
         action = "streamGenerateContent?alt=sse" if stream else "generateContent"
         if "/models/" in self.base_url:
             return f"{self.base_url}:{action}"
-        return f"{self.base_url}/models/{self.model}:{action}"
+        model_name = self.model.removeprefix("models/")
+        return f"{self.base_url}/models/{model_name}:{action}"
 
     @staticmethod
     def _build_payload(messages):
@@ -69,6 +70,8 @@ class GeminiProvider(BaseProvider):
             data=json.dumps(self._build_payload(messages)).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": DEFAULT_USER_AGENT,
                 "x-goog-api-key": self.api_key,
             },
             method="POST",
@@ -79,7 +82,7 @@ class GeminiProvider(BaseProvider):
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:500]
             if error.code in (401, 403):
-                raise PermissionError(f"Error de autenticación HTTP {error.code}") from error
+                raise PermissionError(format_auth_error(error.code, detail)) from error
             raise RuntimeError(f"Error HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise ConnectionError(f"Error de conexión: {error.reason}") from error
@@ -99,6 +102,8 @@ class GeminiProvider(BaseProvider):
             data=json.dumps(self._build_payload(messages)).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": DEFAULT_USER_AGENT,
                 "x-goog-api-key": self.api_key,
             },
             method="POST",
@@ -126,7 +131,7 @@ class GeminiProvider(BaseProvider):
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:500]
             if error.code in (401, 403):
-                raise PermissionError(f"Error de autenticación HTTP {error.code}") from error
+                raise PermissionError(format_auth_error(error.code, detail)) from error
             raise RuntimeError(f"Error HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise ConnectionError(f"Error de conexión: {error.reason}") from error

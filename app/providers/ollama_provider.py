@@ -2,7 +2,7 @@ import json
 import urllib.error
 import urllib.request
 
-from app.providers.base import BaseProvider
+from app.providers.base import BaseProvider, DEFAULT_USER_AGENT
 
 
 class OllamaProvider(BaseProvider):
@@ -20,7 +20,7 @@ class OllamaProvider(BaseProvider):
         request = urllib.request.Request(
             self.url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": DEFAULT_USER_AGENT},
             method="POST",
         )
         try:
@@ -50,7 +50,7 @@ class OllamaProvider(BaseProvider):
         request = urllib.request.Request(
             self.url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": DEFAULT_USER_AGENT},
             method="POST",
         )
         try:

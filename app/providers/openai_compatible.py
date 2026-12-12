@@ -2,7 +2,7 @@ import json
 import urllib.error
 import urllib.request
 
-from app.providers.base import BaseProvider
+from app.providers.base import BaseProvider, DEFAULT_USER_AGENT, format_auth_error
 
 
 class OpenAICompatibleProvider(BaseProvider):
@@ -12,7 +12,11 @@ class OpenAICompatibleProvider(BaseProvider):
         self.url = url
 
     def _headers(self):
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
@@ -37,7 +41,7 @@ class OpenAICompatibleProvider(BaseProvider):
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:500]
             if error.code in (401, 403):
-                raise PermissionError(f"Error de autenticación HTTP {error.code}") from error
+                raise PermissionError(format_auth_error(error.code, detail)) from error
             raise RuntimeError(f"Error HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise ConnectionError(f"Error de conexión: {error.reason}") from error
@@ -110,7 +114,7 @@ class OpenAICompatibleProvider(BaseProvider):
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:500]
             if error.code in (401, 403):
-                raise PermissionError(f"Error de autenticación HTTP {error.code}") from error
+                raise PermissionError(format_auth_error(error.code, detail)) from error
             raise RuntimeError(f"Error HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise ConnectionError(f"Error de conexión: {error.reason}") from error

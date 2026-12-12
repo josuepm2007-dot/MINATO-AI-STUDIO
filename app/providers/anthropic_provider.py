@@ -2,7 +2,7 @@ import json
 import urllib.error
 import urllib.request
 
-from app.providers.base import BaseProvider
+from app.providers.base import BaseProvider, DEFAULT_USER_AGENT, format_auth_error
 
 
 class AnthropicProvider(BaseProvider):
@@ -40,6 +40,8 @@ class AnthropicProvider(BaseProvider):
     def _headers(self):
         return {
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
             "x-api-key": self.api_key,
             "anthropic-version": "2023-06-01",
         }
@@ -59,7 +61,7 @@ class AnthropicProvider(BaseProvider):
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:500]
             if error.code in (401, 403):
-                raise PermissionError(f"Error de autenticación HTTP {error.code}") from error
+                raise PermissionError(format_auth_error(error.code, detail)) from error
             raise RuntimeError(f"Error HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise ConnectionError(f"Error de conexión: {error.reason}") from error
@@ -112,7 +114,7 @@ class AnthropicProvider(BaseProvider):
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:500]
             if error.code in (401, 403):
-                raise PermissionError(f"Error de autenticación HTTP {error.code}") from error
+                raise PermissionError(format_auth_error(error.code, detail)) from error
             raise RuntimeError(f"Error HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise ConnectionError(f"Error de conexión: {error.reason}") from error
