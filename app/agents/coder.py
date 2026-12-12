@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.core.router import AIRouter
+from app.agents.permissions import AgentPermissions
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -14,9 +15,10 @@ BACKUPS = ROOT / "backups"
 
 class CodingAgent:
 
-    def __init__(self, workspace):
+    def __init__(self, workspace, permissions=None):
         self.workspace = Path(workspace).resolve()
         self.router = AIRouter()
+        self.permissions = permissions or AgentPermissions()
 
         if not self.workspace.is_dir():
             raise ValueError("El proyecto no existe.")
@@ -49,6 +51,7 @@ class CodingAgent:
         return target
 
     def read_project(self, max_files=40):
+        self.permissions.check('read')
         files = []
         ignored = {
             ".git", ".venv", "__pycache__",
@@ -144,6 +147,7 @@ ARCHIVOS DEL PROYECTO:
         }
 
     def apply_change(self, change, approved=False):
+        self.permissions.check('write')
 
         if not approved:
             raise PermissionError(
