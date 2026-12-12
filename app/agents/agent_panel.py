@@ -1,3 +1,4 @@
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton,
     QTextEdit, QMessageBox, QLineEdit, QHBoxLayout,
@@ -11,11 +12,12 @@ from app.workspace.rollback import RollbackManager
 
 class AgentPanel(QWidget):
 
-    def __init__(self, workspace_getter, provider_getter):
+    def __init__(self, workspace_getter, provider_getter, on_workspace_changed=None):
         super().__init__()
 
         self.workspace_getter = workspace_getter
         self.provider_getter = provider_getter
+        self.on_workspace_changed = on_workspace_changed
 
         self.worker = None
         self.agent = None
@@ -30,18 +32,33 @@ class AgentPanel(QWidget):
 
         self.task = QTextEdit()
         self.task.setPlaceholderText(
-            "Describe qué quieres que el agente analice..."
+            "Describe qué quieres que el agente analice o modifique..."
         )
-        self.task.setMaximumHeight(100)
+        self.task.setMaximumHeight(95)
         layout.addWidget(self.task)
+
+        action_buttons = QHBoxLayout()
 
         self.run_button = QPushButton("ANALIZAR PROYECTO")
         self.run_button.clicked.connect(self.run_agent)
-        layout.addWidget(self.run_button)
+        action_buttons.addWidget(self.run_button)
+
+        self.propose_button = QPushButton("PROPONER CAMBIOS (IA)")
+        self.propose_button.clicked.connect(self.propose_changes)
+        action_buttons.addWidget(self.propose_button)
+
+        layout.addLayout(action_buttons)
 
         self.output = QTextEdit()
         self.output.setReadOnly(True)
         layout.addWidget(self.output)
+
+        layout.addWidget(QLabel("PROPUESTAS GENERADAS POR EL AGENTE"))
+
+        self.proposals_list = QListWidget()
+        self.proposals_list.setMaximumHeight(110)
+        self.proposals_list.itemClicked.connect(self.load_proposal)
+        layout.addWidget(self.proposals_list)
 
         layout.addWidget(QLabel("CAMBIOS DEL PROYECTO"))
 
@@ -97,11 +114,15 @@ class AgentPanel(QWidget):
         self.history_list = QListWidget()
         layout.addWidget(self.history_list)
 
-    # ---------------------------------
-    # ANALIZAR PROYECTO
-    # ---------------------------------
+    def _set_busy(self, busy):
+        enabled = not busy
+        self.run_button.setEnabled(enabled)
+        self.propose_button.setEnabled(enabled)
 
-    def run_agent(self):
+    def _start_worker(self, mode):
+        if self.worker and self.worker.isRunning():
+            return
+
         workspace = self.workspace_getter()
         task = self.task.toPlainText().strip()
 
@@ -114,35 +135,85 @@ class AgentPanel(QWidget):
         if not task:
             return
 
-        self.run_button.setEnabled(False)
-        self.output.setPlainText("Analizando proyecto...")
-        self.status.setText("ANALIZANDO...")
+        self._set_busy(True)
+
+        if mode == "propose":
+            self.proposals_list.clear()
+            self.output.setPlainText("Generando propuesta de cambios...")
+            self.status.setText("PROPONIENDO CAMBIOS...")
+        else:
+            self.output.setPlainText("Analizando proyecto...")
+            self.status.setText("ANALIZANDO...")
 
         self.worker = AgentWorker(
             workspace,
             task,
-            self.provider_getter()
+            self.provider_getter(),
+            mode=mode
         )
 
         self.worker.completed.connect(self.on_completed)
+        self.worker.proposed.connect(self.on_proposed)
         self.worker.failed.connect(self.on_failed)
-        self.worker.finished.connect(
-            lambda: self.run_button.setEnabled(True)
-        )
+        self.worker.finished.connect(lambda: self._set_busy(False))
 
         self.worker.start()
+
+    def run_agent(self):
+        self._start_worker("analyze")
+
+    def propose_changes(self):
+        self._start_worker("propose")
 
     def on_completed(self, result):
         self.output.setPlainText(str(result))
         self.status.setText("ANÁLISIS COMPLETADO")
 
+    def on_proposed(self, result):
+        summary = result.get("summary") or "Propuesta generada."
+        provider = result.get("provider", "")
+        model = result.get("model", "")
+        changes = result.get("changes", [])
+
+        header = f"[{provider} | {model}]" if model else f"[{provider}]"
+        lines = [f"{header} {summary}", ""]
+
+        self.proposals_list.clear()
+        for item_data in changes:
+            action = item_data.get("action", "modify").upper()
+            path = item_data.get("path", "")
+            reason = item_data.get("reason", "")
+            lines.append(f"- [{action}] {path}: {reason}")
+
+            item = QListWidgetItem(f"[{action}] {path}")
+            item.setData(Qt.ItemDataRole.UserRole, item_data)
+            self.proposals_list.addItem(item)
+
+        if not changes:
+            lines.append("No se generaron cambios válidos sobre archivos del proyecto.")
+
+        self.output.setPlainText("\n".join(lines))
+        self.status.setText(f"PROPUESTAS LISTAS: {len(changes)}")
+
+        if changes:
+            self.proposals_list.setCurrentRow(0)
+            self.load_proposal(self.proposals_list.item(0))
+
+    def load_proposal(self, item):
+        if item is None:
+            return
+
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, dict):
+            return
+
+        self.file_path.setText(data.get("path", ""))
+        self.new_content.setPlainText(data.get("content", ""))
+        self.preview_change(action=data.get("action", "modify"))
+
     def on_failed(self, error):
         self.output.setPlainText("ERROR:\n" + str(error))
         self.status.setText("ERROR")
-
-    # ---------------------------------
-    # PREPARAR MODIFICACIÓN
-    # ---------------------------------
 
     def refresh_history(self):
         workspace = self.workspace_getter()
@@ -215,11 +286,13 @@ class AgentPanel(QWidget):
             )
 
             self.refresh_history()
+            if self.on_workspace_changed:
+                self.on_workspace_changed()
 
         except Exception as error:
             QMessageBox.critical(self, "ERROR AL RESTAURAR", str(error))
 
-    def preview_change(self):
+    def preview_change(self, checked=False, action=None):
         workspace = self.workspace_getter()
         relative_path = self.file_path.text().strip()
         content = self.new_content.toPlainText()
@@ -238,11 +311,12 @@ class AgentPanel(QWidget):
 
         try:
             self.agent = CodingAgent(workspace)
+            target = self.agent.safe_path(relative_path)
 
-            change = self.agent.prepare_change(
-                relative_path,
-                content
-            )
+            if action == "create" or not target.exists():
+                change = self.agent.prepare_creation(relative_path, content)
+            else:
+                change = self.agent.prepare_change(relative_path, content)
 
             diff = self.agent.preview_change(change)
 
@@ -269,22 +343,20 @@ class AgentPanel(QWidget):
                 self, "ERROR AL GENERAR DIFF", str(error)
             )
 
-    # ---------------------------------
-    # APROBAR Y APLICAR
-    # ---------------------------------
-
     def apply_change(self):
         if not self.agent or not self.pending_change:
             return
 
         relative_path = self.pending_change["path"]
+        action = self.pending_change.get("action", "modify")
+        action_text = "crear" if action == "create" else "modificar"
 
         answer = QMessageBox.question(
             self,
             "AUTORIZACIÓN MINATO",
-            f"¿Deseas modificar este archivo?\n\n"
+            f"¿Deseas {action_text} este archivo?\n\n"
             f"{relative_path}\n\n"
-            "Se creará una copia de seguridad antes de modificarlo.",
+            "Se aplicará de forma atómica con respaldo previo si existe.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -295,8 +367,6 @@ class AgentPanel(QWidget):
         self.apply_button.setEnabled(False)
 
         try:
-            # El permiso de escritura se concede
-            # únicamente para esta operación.
             self.agent.permissions.grant("write")
 
             result = self.agent.apply_change(
@@ -304,12 +374,13 @@ class AgentPanel(QWidget):
                 approved=True
             )
 
+            backup_line = f"Backup: {result['backup']}" if result.get("backup") else "Archivo nuevo creado."
             QMessageBox.information(
                 self,
                 "MINATO",
-                "Modificación aplicada correctamente.\n\n"
+                "Operación aplicada correctamente.\n\n"
                 f"Archivo: {result['modified']}\n"
-                f"Backup: {result['backup']}"
+                f"{backup_line}"
             )
 
             self.status.setText("MODIFICACIÓN APLICADA")
@@ -319,6 +390,8 @@ class AgentPanel(QWidget):
 
             self.pending_change = None
             self.agent = None
+            if self.on_workspace_changed:
+                self.on_workspace_changed()
 
         except Exception as error:
             QMessageBox.critical(
@@ -330,5 +403,3 @@ class AgentPanel(QWidget):
             self.apply_button.setEnabled(
                 self.pending_change is not None
             )
-
-

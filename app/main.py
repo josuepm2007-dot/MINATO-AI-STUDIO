@@ -689,10 +689,15 @@ class MainWindow(QMainWindow):
         except Exception as error:
             QMessageBox.critical(self, "Error", str(error))
 
+    def _on_agent_workspace_changed(self):
+        self.refresh_files()
+        self.refresh_backups()
+
     def build_agent_tab(self):
         panel = AgentPanel(
             lambda: workspace.get("path"),
-            lambda: self.provider_combo.currentText()
+            lambda: self.provider_combo.currentText(),
+            on_workspace_changed=self._on_agent_workspace_changed
         )
         return panel
 
