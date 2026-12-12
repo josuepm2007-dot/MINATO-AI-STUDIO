@@ -2,6 +2,8 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
+from app.core.logger import get_logger
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKUPS = ROOT / "backups"
@@ -12,6 +14,7 @@ class RollbackManager:
     def __init__(self, workspace):
         self.workspace = Path(workspace).resolve()
 
+        self.logger = get_logger("Rollback")
         if not self.workspace.is_dir():
             raise ValueError("El proyecto no existe.")
 
@@ -105,6 +108,7 @@ class RollbackManager:
             temporary.unlink(missing_ok=True)
             raise
 
+        self.logger.info("Backup restaurado: %s -> %s", backup.name, relative_target)
         return {
             "restored": str(target),
             "safety_backup": str(safety_backup)

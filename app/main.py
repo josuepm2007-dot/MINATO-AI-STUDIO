@@ -11,6 +11,7 @@ from datetime import datetime
 from PySide6.QtCore import Qt, QThread, Signal
 from app.agents.agent_panel import AgentPanel
 from app.workspace.rollback import RollbackManager
+from app.workspace.manager import WorkspaceManager
 from app.providers.provider_manager import ProviderManager
 from app.core.router import AIRouter
 from app.core.conversations import ConversationManager
@@ -119,6 +120,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("MINATO AI STUDIO")
         self.resize(1250, 800)
 
+        self.workspace_manager = WorkspaceManager()
         self.conversations = ConversationManager(DATABASE)
         self.current_conversation_id = self.conversations.ensure_default_conversation()
         self.router = AIRouter()
@@ -552,38 +554,122 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(page)
 
         left = QVBoxLayout()
+        left.addWidget(QLabel("PROYECTOS"))
+
+        self.project_combo = QComboBox()
+        self.project_combo.currentIndexChanged.connect(self.on_project_selected)
+        left.addWidget(self.project_combo)
+
+        proj_buttons = QHBoxLayout()
+        choose = QPushButton("AUTORIZAR CARPETA")
+        choose.clicked.connect(self.choose_workspace)
+        remove_proj = QPushButton("QUITAR")
+        remove_proj.clicked.connect(self.remove_current_project)
+        proj_buttons.addWidget(choose)
+        proj_buttons.addWidget(remove_proj)
+        left.addLayout(proj_buttons)
 
         self.workspace_label = QLabel(
             workspace.get("path") or "Ninguna carpeta autorizada"
         )
         self.workspace_label.setWordWrap(True)
+        left.addWidget(self.workspace_label)
 
-        choose = QPushButton("AUTORIZAR CARPETA")
-        choose.clicked.connect(self.choose_workspace)
+        self.file_filter = QLineEdit()
+        self.file_filter.setPlaceholderText("Filtrar archivos...")
+        self.file_filter.textChanged.connect(self.refresh_files)
+        left.addWidget(self.file_filter)
 
         self.file_list = QListWidget()
         self.file_list.itemDoubleClicked.connect(self.open_file)
-
-        left.addWidget(self.workspace_label)
-        left.addWidget(choose)
         left.addWidget(self.file_list)
+
+        new_file_btn = QPushButton("NUEVO ARCHIVO")
+        new_file_btn.clicked.connect(self.create_workspace_file)
+        left.addWidget(new_file_btn)
 
         right = QVBoxLayout()
 
+        self.current_file_label = QLabel("Sin archivo abierto")
+        self.current_file_label.setStyleSheet("font-weight:bold;color:#7dd3fc;")
+        right.addWidget(self.current_file_label)
+
         self.editor = QTextEdit()
         self.editor.setPlaceholderText("Selecciona un archivo...")
-        right.addWidget(self.editor)
+        right.addWidget(self.editor, 3)
 
         save = QPushButton("GUARDAR CAMBIOS")
         save.clicked.connect(self.save_file)
         right.addWidget(save)
+
+        right.addWidget(QLabel("REGISTRO DE OPERACIONES"))
+        self.operations_list = QListWidget()
+        self.operations_list.setMaximumHeight(130)
+        right.addWidget(self.operations_list, 1)
 
         layout.addLayout(left, 1)
         layout.addLayout(right, 3)
 
         self.tabs.addTab(page, "WORKSPACE")
 
+        self.refresh_projects_combo()
         self.refresh_files()
+        self.refresh_operations()
+
+    def refresh_projects_combo(self):
+        if not hasattr(self, "project_combo"):
+            return
+
+        active = self.workspace_manager.get_active_path()
+        workspace["path"] = active
+        projects = self.workspace_manager.list_projects()
+
+        self.project_combo.blockSignals(True)
+        self.project_combo.clear()
+        target_index = 0
+        for idx, proj in enumerate(projects):
+            self.project_combo.addItem(f"{proj['name']} — {proj['path']}", proj["path"])
+            if proj["path"] == active:
+                target_index = idx
+        if projects:
+            self.project_combo.setCurrentIndex(target_index)
+        self.project_combo.blockSignals(False)
+
+        self.workspace_label.setText(active or "Ninguna carpeta autorizada")
+
+    def on_project_selected(self, index):
+        if index < 0:
+            return
+        folder = self.project_combo.itemData(index)
+        if not folder or folder == workspace.get("path"):
+            return
+        try:
+            active = self.workspace_manager.switch_project(folder)
+            workspace["path"] = active
+            self.current_file = None
+            self.current_file_label.setText("Sin archivo abierto")
+            self.editor.clear()
+            self.refresh_projects_combo()
+            self.refresh_files()
+            self.refresh_backups()
+            self.refresh_operations()
+            self.refresh_operations()
+        except Exception as error:
+            QMessageBox.warning(self, "Workspace", str(error))
+
+    def remove_current_project(self):
+        active = self.workspace_manager.get_active_path()
+        if not active:
+            return
+        new_active = self.workspace_manager.remove_project(active)
+        workspace["path"] = new_active
+        self.current_file = None
+        self.current_file_label.setText("Sin archivo abierto")
+        self.editor.clear()
+        self.refresh_projects_combo()
+        self.refresh_files()
+        self.refresh_backups()
+        self.refresh_operations()
 
     def choose_workspace(self):
         folder = QFileDialog.getExistingDirectory(
@@ -593,98 +679,124 @@ class MainWindow(QMainWindow):
         if not folder:
             return
 
-        workspace["path"] = str(Path(folder).resolve())
-        save_json(WORKSPACE_FILE, workspace)
+        try:
+            active = self.workspace_manager.authorize_project(folder)
+        except Exception as error:
+            QMessageBox.warning(self, "Seguridad Workspace", str(error))
+            return
 
-        self.workspace_label.setText(folder)
+        workspace["path"] = active
         self.current_file = None
+        self.current_file_label.setText("Sin archivo abierto")
         self.editor.clear()
+        self.refresh_projects_combo()
         self.refresh_files()
         self.refresh_backups()
+        self.refresh_operations()
+
+    def refresh_operations(self):
+        if not hasattr(self, "operations_list"):
+            return
+        self.operations_list.clear()
+        for entry in self.workspace_manager.list_operations(limit=50):
+            line = (
+                f"{entry.get('timestamp', '')} | "
+                f"{entry.get('action', '')} | "
+                f"{entry.get('target', '')} | "
+                f"{entry.get('detail', '')}"
+            )
+            self.operations_list.addItem(line)
 
     def refresh_files(self):
         self.file_list.clear()
 
         base = workspace.get("path")
-
         if not base or not Path(base).is_dir():
             return
 
-        ignored = {".git", ".venv", "__pycache__", "node_modules"}
-
-        for path in Path(base).rglob("*"):
-            if any(part in ignored for part in path.parts):
-                continue
-
-            if path.is_file():
-                try:
-                    relative = path.relative_to(base)
-                    self.file_list.addItem(str(relative))
-                except ValueError:
-                    pass
+        query = self.file_filter.text() if hasattr(self, "file_filter") else ""
+        try:
+            for item in self.workspace_manager.list_files(query=query, workspace_path=base):
+                self.file_list.addItem(item["path"])
+        except Exception as error:
+            QMessageBox.warning(self, "Workspace", str(error))
 
     def open_file(self, item):
-        base = Path(workspace["path"]).resolve()
-        target = (base / item.text()).resolve()
-
-        if not target.is_relative_to(base):
-            QMessageBox.warning(self, "Seguridad", "Ruta no autorizada.")
-            return
-
-        if target.stat().st_size > 2_000_000:
-            QMessageBox.warning(
-                self, "Archivo grande", "Límite de lectura: 2 MB."
-            )
-            return
-
+        rel = item.text()
         try:
-            content = target.read_text(encoding="utf-8")
+            content = self.workspace_manager.read_file(rel, workspace_path=workspace.get("path"))
         except Exception as error:
             QMessageBox.warning(self, "Archivo", str(error))
             return
 
-        self.current_file = target
+        self.current_file = rel
+        self.current_file_label.setText(rel)
         self.editor.setPlainText(content)
+
+    def create_workspace_file(self):
+        base = workspace.get("path")
+        if not base:
+            QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
+            return
+
+        rel, ok = QInputDialog.getText(
+            self, "Nuevo archivo", "Ruta relativa dentro del proyecto:"
+        )
+        if not ok or not rel.strip():
+            return
+
+        rel = rel.strip()
+        answer = QMessageBox.question(
+            self,
+            "Confirmar creación",
+            f"¿Crear el archivo?\n\n{rel}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            self.workspace_manager.permissions.grant("write")
+            self.workspace_manager.create_file(rel, "", approved=True, workspace_path=base)
+            self.current_file = rel
+            self.current_file_label.setText(rel)
+            self.editor.clear()
+            self.refresh_files()
+            self.refresh_operations()
+        except Exception as error:
+            QMessageBox.critical(self, "Error", str(error))
 
     def save_file(self):
         if not self.current_file:
             return
 
-        base = Path(workspace["path"]).resolve()
-        target = self.current_file.resolve()
-
-        if not target.is_relative_to(base):
-            QMessageBox.warning(self, "Seguridad", "Ruta no autorizada.")
-            return
-
+        base = workspace.get("path")
         answer = QMessageBox.question(
             self,
             "Confirmar modificación",
-            f"¿Crear una copia de seguridad y modificar?\n\n{target}"
+            f"¿Crear una copia de seguridad y modificar?\n\n{self.current_file}"
         )
 
         if answer != QMessageBox.StandardButton.Yes:
             return
 
         try:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            relative = target.relative_to(base)
-
-            backup = BACKUPS / timestamp / relative
-            backup.parent.mkdir(parents=True, exist_ok=True)
-
-            shutil.copy2(target, backup)
-
-            target.write_text(
+            self.workspace_manager.permissions.grant("write")
+            result = self.workspace_manager.save_file(
+                self.current_file,
                 self.editor.toPlainText(),
-                encoding="utf-8"
+                approved=True,
+                workspace_path=base
             )
 
             QMessageBox.information(
-                self, "MINATO", f"Archivo guardado.\nBackup:\n{backup}"
+                self, "MINATO", f"Archivo guardado.\nBackup:\n{result['backup']}"
             )
 
             self.refresh_files()
+            self.refresh_backups()
+            self.refresh_operations()
 
         except Exception as error:
             QMessageBox.critical(self, "Error", str(error))
@@ -692,6 +804,7 @@ class MainWindow(QMainWindow):
     def _on_agent_workspace_changed(self):
         self.refresh_files()
         self.refresh_backups()
+        self.refresh_operations()
 
     def build_agent_tab(self):
         panel = AgentPanel(
@@ -772,6 +885,7 @@ class MainWindow(QMainWindow):
         try:
             manager = RollbackManager(base)
             result = manager.restore(backup, approved=True)
+            self.workspace_manager.record_operation('restore_backup', target=selected.text(), detail=result['restored'])
 
             QMessageBox.information(
                 self, "MINATO", f"Archivo restaurado:\n{result['restored']}"
