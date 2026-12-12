@@ -9,17 +9,21 @@ from pathlib import Path
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from app.agents.agent_panel import AgentPanel
 from app.workspace.rollback import RollbackManager
 from app.workspace.manager import WorkspaceManager
 from app.providers.provider_manager import ProviderManager
 from app.core.router import AIRouter
 from app.core.conversations import ConversationManager
+from app.core.settings import PATHS
+from app.ui.theme import MINATO_DARK_THEME
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTextEdit, QLineEdit, QTabWidget,
-    QListWidget, QListWidgetItem, QMessageBox, QFileDialog, QComboBox, QInputDialog
+    QListWidget, QListWidgetItem, QMessageBox, QFileDialog, QComboBox, QInputDialog,
+    QSplitter, QProgressBar
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -127,44 +131,7 @@ class MainWindow(QMainWindow):
         self.current_file = None
         self.worker = None
 
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #10121c;
-                color: #e8eaff;
-                font-family: 'Inter';
-                font-size: 13px;
-            }
-            QPushButton {
-                background: #24283c;
-                border: 1px solid #393e5d;
-                border-radius: 9px;
-                padding: 10px;
-            }
-            QPushButton:hover {
-                background: #343b5c;
-                border-color: #00bfff;
-            }
-            QTextEdit, QLineEdit, QListWidget, QComboBox {
-                background: #181b29;
-                border: 1px solid #343952;
-                border-radius: 9px;
-                padding: 9px;
-                selection-background-color: #704cff;
-            }
-            QTabWidget::pane {
-                border: 1px solid #292e45;
-                border-radius: 10px;
-            }
-            QTabBar::tab {
-                background: #181b29;
-                padding: 12px 22px;
-                margin: 3px;
-                border-radius: 7px;
-            }
-            QTabBar::tab:selected {
-                background: #5141a8;
-            }
-        """)
+        self.setStyleSheet(MINATO_DARK_THEME)
 
         self.build_ui()
 
@@ -173,39 +140,75 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         main = QVBoxLayout(central)
+        main.setContentsMargins(14, 12, 14, 10)
+        main.setSpacing(10)
 
         header = QHBoxLayout()
 
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
         title = QLabel("MINATO AI STUDIO")
-        title.setStyleSheet(
-            "font-size:25px;font-weight:bold;color:#00bfff;"
-        )
-
+        title.setObjectName("headerTitle")
         subtitle = QLabel("MULTI-AGENT INTELLIGENCE ENVIRONMENT")
+        subtitle.setObjectName("headerSubtitle")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
 
-        header.addWidget(title)
+        self.provider_badge = QLabel("IA: comprobando...")
+        self.provider_badge.setObjectName("statusBadge")
+
+        self.workspace_badge = QLabel("Proyecto: sin autorizar")
+        self.workspace_badge.setObjectName("statusBadge")
+
+        header.addLayout(title_box)
         header.addStretch()
-        header.addWidget(subtitle)
+        header.addWidget(self.provider_badge)
+        header.addWidget(self.workspace_badge)
 
         main.addLayout(header)
+
+        self.loading_bar = QProgressBar()
+        self.loading_bar.setRange(0, 0)
+        self.loading_bar.setVisible(False)
+        main.addWidget(self.loading_bar)
 
         self.tabs = QTabWidget()
         main.addWidget(self.tabs)
 
         self.build_chat()
-        self.build_providers()
-        self.build_workspace()
-        self.build_settings()
         self.tabs.addTab(self.build_agent_tab(), "AGENTE")
+        self.build_workspace()
+        self.build_providers()
         self.tabs.addTab(self.build_rollback_tab(), "RESTAURACIÓN")
+        self.build_settings()
+
+        self.update_status_indicators()
+
+    def update_status_indicators(self):
+        if hasattr(self, "provider_badge"):
+            available = self.router.available_providers()
+            if available:
+                self.provider_badge.setText(
+                    f"IA: {len(available)} activo(s) · {available[0]}"
+                )
+            else:
+                self.provider_badge.setText("IA: sin proveedores activos")
+
+        if hasattr(self, "workspace_badge"):
+            active = workspace.get("path")
+            if active:
+                self.workspace_badge.setText(f"Proyecto: {Path(active).name}")
+            else:
+                self.workspace_badge.setText("Proyecto: sin autorizar")
 
     # CHAT
 
     def build_chat(self):
         page = QWidget()
         root = QHBoxLayout(page)
-
-        sidebar = QVBoxLayout()
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        sidebar_widget = QWidget()
+        sidebar = QVBoxLayout(sidebar_widget)
         sidebar.addWidget(QLabel("CONVERSACIONES"))
 
         self.conversation_list = QListWidget()
@@ -223,6 +226,7 @@ class MainWindow(QMainWindow):
         self.rename_conv_button.clicked.connect(self.rename_conversation)
 
         self.delete_conv_button = QPushButton("Eliminar")
+        self.delete_conv_button.setObjectName("dangerButton")
         self.delete_conv_button.clicked.connect(self.delete_conversation)
 
         conv_buttons.addWidget(self.new_conv_button)
@@ -230,7 +234,8 @@ class MainWindow(QMainWindow):
         conv_buttons.addWidget(self.delete_conv_button)
         sidebar.addLayout(conv_buttons)
 
-        chat_area = QVBoxLayout()
+        chat_widget = QWidget()
+        chat_area = QVBoxLayout(chat_widget)
 
         top = QHBoxLayout()
 
@@ -258,12 +263,20 @@ class MainWindow(QMainWindow):
         self.input.setMaximumHeight(110)
         chat_area.addWidget(self.input)
 
-        self.send_button = QPushButton("ENVIAR MENSAJE")
+        self.send_button = QPushButton("ENVIAR MENSAJE (Ctrl+Enter)")
+        self.send_button.setObjectName("primaryButton")
         self.send_button.clicked.connect(self.send_message)
         chat_area.addWidget(self.send_button)
 
-        root.addLayout(sidebar, 1)
-        root.addLayout(chat_area, 3)
+        send_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self.input)
+        send_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+        send_shortcut.activated.connect(self.send_message)
+
+        splitter.addWidget(sidebar_widget)
+        splitter.addWidget(chat_widget)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        root.addWidget(splitter)
 
         self.tabs.addTab(page, "CHAT IA")
 
@@ -280,6 +293,8 @@ class MainWindow(QMainWindow):
 
     def _set_chat_busy(self, busy):
         enabled = not busy
+        if hasattr(self, "loading_bar"):
+            self.loading_bar.setVisible(busy)
         self.input.setEnabled(enabled)
         self.send_button.setEnabled(enabled)
         self.provider_combo.setEnabled(enabled)
@@ -548,12 +563,14 @@ class MainWindow(QMainWindow):
             self.provider_combo.setToolTip(
                 "Proveedor preferido. MINATO utilizará fallback automático."
             )
+        self.update_status_indicators()
 
     def build_workspace(self):
         page = QWidget()
         layout = QHBoxLayout(page)
-
-        left = QVBoxLayout()
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        left_widget = QWidget()
+        left = QVBoxLayout(left_widget)
         left.addWidget(QLabel("PROYECTOS"))
 
         self.project_combo = QComboBox()
@@ -588,7 +605,8 @@ class MainWindow(QMainWindow):
         new_file_btn.clicked.connect(self.create_workspace_file)
         left.addWidget(new_file_btn)
 
-        right = QVBoxLayout()
+        right_widget = QWidget()
+        right = QVBoxLayout(right_widget)
 
         self.current_file_label = QLabel("Sin archivo abierto")
         self.current_file_label.setStyleSheet("font-weight:bold;color:#7dd3fc;")
@@ -599,6 +617,7 @@ class MainWindow(QMainWindow):
         right.addWidget(self.editor, 3)
 
         save = QPushButton("GUARDAR CAMBIOS")
+        save.setObjectName("primaryButton")
         save.clicked.connect(self.save_file)
         right.addWidget(save)
 
@@ -607,8 +626,11 @@ class MainWindow(QMainWindow):
         self.operations_list.setMaximumHeight(130)
         right.addWidget(self.operations_list, 1)
 
-        layout.addLayout(left, 1)
-        layout.addLayout(right, 3)
+        splitter.addWidget(left_widget)
+        splitter.addWidget(right_widget)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        layout.addWidget(splitter)
 
         self.tabs.addTab(page, "WORKSPACE")
 
@@ -636,6 +658,7 @@ class MainWindow(QMainWindow):
         self.project_combo.blockSignals(False)
 
         self.workspace_label.setText(active or "Ninguna carpeta autorizada")
+        self.update_status_indicators()
 
     def on_project_selected(self, index):
         if index < 0:
@@ -902,17 +925,30 @@ class MainWindow(QMainWindow):
     def build_settings(self):
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setSpacing(10)
 
-        layout.addWidget(QLabel("MINATO AI STUDIO"))
-        layout.addWidget(QLabel("Configuración local"))
-        layout.addWidget(QLabel(f"Directorio: {ROOT}"))
+        header = QLabel("CONFIGURACIÓN CENTRALIZADA")
+        header.setStyleSheet("font-size:16px;font-weight:bold;color:#38bdf8;")
+        layout.addWidget(header)
+
+        layout.addWidget(QLabel(f"Directorio raíz: {ROOT}"))
+        layout.addWidget(QLabel(f"Configuración: {PATHS['config']}"))
         layout.addWidget(QLabel(f"Base de datos: {DATABASE}"))
         layout.addWidget(QLabel(f"Backups: {BACKUPS}"))
+        layout.addWidget(QLabel(f"Logs: {PATHS['logs']}"))
 
-        refresh = QPushButton("ACTUALIZAR EXPLORADOR")
-        refresh.clicked.connect(self.refresh_files)
+        actions = QHBoxLayout()
+        refresh_files_btn = QPushButton("ACTUALIZAR EXPLORADOR")
+        refresh_files_btn.clicked.connect(self.refresh_files)
+        refresh_providers_btn = QPushButton("REFRESCAR PROVEEDORES")
+        refresh_providers_btn.clicked.connect(self.refresh_provider_combo)
+        refresh_backups_btn = QPushButton("REFRESCAR BACKUPS")
+        refresh_backups_btn.clicked.connect(self.refresh_backups)
 
-        layout.addWidget(refresh)
+        actions.addWidget(refresh_files_btn)
+        actions.addWidget(refresh_providers_btn)
+        actions.addWidget(refresh_backups_btn)
+        layout.addLayout(actions)
         layout.addStretch()
 
         self.tabs.addTab(page, "CONFIGURACIÓN")

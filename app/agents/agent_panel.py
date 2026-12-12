@@ -2,7 +2,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton,
     QTextEdit, QMessageBox, QLineEdit, QHBoxLayout,
-    QListWidget, QListWidgetItem, QInputDialog
+    QListWidget, QListWidgetItem, QInputDialog, QProgressBar
 )
 
 from app.agents.agent_worker import AgentWorker
@@ -46,6 +46,7 @@ class AgentPanel(QWidget):
         action_buttons.addWidget(self.run_button)
 
         self.propose_button = QPushButton("PROPONER CAMBIOS (IA)")
+        self.propose_button.setObjectName("primaryButton")
         self.propose_button.clicked.connect(self.propose_changes)
         action_buttons.addWidget(self.propose_button)
 
@@ -121,6 +122,7 @@ class AgentPanel(QWidget):
         buttons.addWidget(self.preview_button)
 
         self.apply_button = QPushButton("APROBAR Y APLICAR")
+        self.apply_button.setObjectName("primaryButton")
         self.apply_button.setEnabled(False)
         self.apply_button.clicked.connect(self.apply_change)
         buttons.addWidget(self.apply_button)
@@ -133,6 +135,11 @@ class AgentPanel(QWidget):
         self.diff_output.setReadOnly(True)
         self.diff_output.setLineWrapMode(QTextEdit.NoWrap)
         layout.addWidget(self.diff_output)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
 
         self.status = QLabel("MINATO AI STUDIO | LISTO")
         layout.addWidget(self.status)
@@ -156,6 +163,8 @@ class AgentPanel(QWidget):
 
     def _set_busy(self, busy):
         enabled = not busy
+        if hasattr(self, "progress"):
+            self.progress.setVisible(busy)
         self.run_button.setEnabled(enabled)
         self.propose_button.setEnabled(enabled)
         self.diagnose_button.setEnabled(enabled)
