@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from app.agents.agent_panel import AgentPanel
 from app.workspace.rollback import RollbackManager
 from app.providers.provider_manager import ProviderManager
+from app.core.router import AIRouter
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -105,7 +106,7 @@ def get_history():
 
 
 class AIWorker(QThread):
-    finished_response = Signal(str)
+    finished_response = Signal(str, str)
     failed = Signal(str)
 
     def __init__(self, provider, messages):
@@ -114,48 +115,24 @@ class AIWorker(QThread):
         self.messages = messages
 
     def run(self):
-        selected = providers.get(self.provider)
-
-        if not selected:
-            self.failed.emit("Proveedor no configurado.")
-            return
-
-        key = selected.get("key", "").strip()
-
-        if not key:
-            self.failed.emit("Configura primero la API Key del proveedor.")
-            return
-
-        payload = {
-            "model": selected["model"],
-            "messages": self.messages,
-            "temperature": 0.7
-        }
-
-        request = urllib.request.Request(
-            selected["url"],
-            data=json.dumps(payload).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {key}"
-            },
-            method="POST"
-        )
-
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                result = json.loads(response.read().decode())
+            router = AIRouter()
 
-            answer = result["choices"][0]["message"]["content"]
-            self.finished_response.emit(answer)
+            result = router.ask(
+                self.messages,
+                preferred=self.provider
+            )
 
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode(errors="replace")
-            self.failed.emit(f"Error HTTP {error.code}: {detail[:1500]}")
+            self.finished_response.emit(
+                result["response"],
+                result["provider"]
+            )
 
         except Exception as error:
             self.failed.emit(str(error))
 
+
+class MainWindow(QMainWindow):
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -165,6 +142,7 @@ class MainWindow(QMainWindow):
         self.resize(1250, 800)
 
         self.history = get_history()
+        self.router = AIRouter()
         self.current_file = None
         self.worker = None
 
@@ -249,7 +227,7 @@ class MainWindow(QMainWindow):
         top = QHBoxLayout()
 
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(providers.keys())
+        self.refresh_provider_combo()
 
         top.addWidget(QLabel("Proveedor:"))
         top.addWidget(self.provider_combo)
@@ -301,12 +279,26 @@ class MainWindow(QMainWindow):
         if not text:
             return
 
+        available = self.router.available_providers()
+
+        if not available:
+            QMessageBox.warning(
+                self,
+                "MINATO AI",
+                "No hay proveedores disponibles.\n\n"
+                "Configura una API Key y activa al menos un proveedor."
+            )
+            return
+
+        preferred = self.provider_combo.currentText()
+
+        if not preferred:
+            preferred = available[0]
+
         self.input.clear()
 
-        provider = self.provider_combo.currentText()
-
         self.display_message("user", text)
-        save_message("user", text, provider)
+        save_message("user", text, preferred)
 
         messages = [
             {
@@ -314,36 +306,64 @@ class MainWindow(QMainWindow):
                 "content": (
                     "Eres MINATO AI STUDIO, un asistente experto en "
                     "programación, Linux, desarrollo y análisis de software. "
+                    "Proporciona respuestas precisas y útiles. "
                     "No afirmes haber ejecutado acciones que no realizaste."
                 )
             }
         ]
 
+        # Historial anterior: evita duplicar el mensaje actual.
         messages.extend([
             {"role": role, "content": content}
             for role, content in self.history[-20:]
         ])
 
-        messages.append({"role": "user", "content": text})
+        messages.append({
+            "role": "user",
+            "content": text
+        })
 
         self.history.append(("user", text))
 
-        self.worker = AIWorker(provider, messages)
-        self.worker.finished_response.connect(self.on_response)
-        self.worker.failed.connect(self.on_error)
+        self.worker = AIWorker(preferred, messages)
+
+        self.worker.finished_response.connect(
+            self.on_response
+        )
+
+        self.worker.failed.connect(
+            self.on_error
+        )
 
         self.input.setEnabled(False)
         self.worker.start()
 
-    def on_response(self, response):
+    def on_response(self, response, provider):
         self.display_message("assistant", response)
-        save_message("assistant", response)
+
+        save_message(
+            "assistant",
+            response,
+            provider
+        )
 
         self.history.append(("assistant", response))
+
         self.input.setEnabled(True)
 
+        # Indica qué proveedor respondió realmente.
+        self.statusBar().showMessage(
+            f"Respuesta recibida de {provider}",
+            8000
+        )
+
     def on_error(self, error):
-        QMessageBox.warning(self, "MINATO AI", error)
+        QMessageBox.warning(
+            self,
+            "MINATO AI - ERROR",
+            error
+        )
+
         self.input.setEnabled(True)
 
     def clear_chat(self):
@@ -361,32 +381,41 @@ class MainWindow(QMainWindow):
 
     def build_providers(self):
         self.provider_manager = ProviderManager(providers)
+
         self.provider_manager.config_changed.connect(
-            self.refresh_provider_selectors
+            self.refresh_provider_combo
         )
-        self.tabs.addTab(self.provider_manager, "PROVEEDORES")
 
-        self.provider_combo.clear()
-        self.provider_combo.addItems(providers.keys())
+        self.tabs.addTab(
+            self.provider_manager,
+            "PROVEEDORES"
+        )
 
-    def refresh_provider_selectors(self):
-        active = [
-            name for name, config in providers.items()
-            if config.get("enabled", True)
-        ]
+    def refresh_provider_combo(self):
+        if not hasattr(self, "provider_combo"):
+            return
 
-        current = self.provider_combo.currentText()
+        previous = self.provider_combo.currentText()
+
+        available = self.router.available_providers()
 
         self.provider_combo.blockSignals(True)
         self.provider_combo.clear()
-        self.provider_combo.addItems(active)
+        self.provider_combo.addItems(available)
 
-        if current in active:
-            self.provider_combo.setCurrentText(current)
+        if previous in available:
+            self.provider_combo.setCurrentText(previous)
 
         self.provider_combo.blockSignals(False)
 
-    # WORKSPACE
+        if not available:
+            self.provider_combo.setToolTip(
+                "Configura una API Key en la pestaña PROVEEDORES."
+            )
+        else:
+            self.provider_combo.setToolTip(
+                "Proveedor preferido. MINATO utilizará fallback automático."
+            )
 
     def build_workspace(self):
         page = QWidget()
