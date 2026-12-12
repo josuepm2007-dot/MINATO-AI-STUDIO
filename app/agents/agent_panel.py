@@ -2,11 +2,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton,
     QTextEdit, QMessageBox, QLineEdit, QHBoxLayout,
-    QListWidget, QListWidgetItem
+    QListWidget, QListWidgetItem, QInputDialog
 )
 
 from app.agents.agent_worker import AgentWorker
 from app.agents.coder import CodingAgent
+from app.agents.tools import AgentTools
 from app.workspace.rollback import RollbackManager
 
 
@@ -22,6 +23,7 @@ class AgentPanel(QWidget):
         self.worker = None
         self.agent = None
         self.pending_change = None
+        self.last_tool_output = ""
 
         self.build_ui()
 
@@ -34,7 +36,7 @@ class AgentPanel(QWidget):
         self.task.setPlaceholderText(
             "Describe qué quieres que el agente analice o modifique..."
         )
-        self.task.setMaximumHeight(95)
+        self.task.setMaximumHeight(85)
         layout.addWidget(self.task)
 
         action_buttons = QHBoxLayout()
@@ -47,16 +49,54 @@ class AgentPanel(QWidget):
         self.propose_button.clicked.connect(self.propose_changes)
         action_buttons.addWidget(self.propose_button)
 
+        self.diagnose_button = QPushButton("DIAGNOSTICAR Y CORREGIR")
+        self.diagnose_button.clicked.connect(self.diagnose_and_fix)
+        action_buttons.addWidget(self.diagnose_button)
+
         layout.addLayout(action_buttons)
 
         self.output = QTextEdit()
         self.output.setReadOnly(True)
         layout.addWidget(self.output)
 
+        layout.addWidget(QLabel("HERRAMIENTAS CONTROLADAS DEL AGENTE"))
+
+        cmd_row = QHBoxLayout()
+        self.command_input = QLineEdit()
+        self.command_input.setPlaceholderText(
+            "Comando permitido (ej: python -m unittest, pytest, git status, ruff check .)"
+        )
+        cmd_row.addWidget(self.command_input, 3)
+
+        self.exec_button = QPushButton("EJECUTAR")
+        self.exec_button.clicked.connect(self.run_controlled_command)
+        cmd_row.addWidget(self.exec_button)
+        layout.addLayout(cmd_row)
+
+        tools_row = QHBoxLayout()
+        self.tests_button = QPushButton("EJECUTAR TESTS")
+        self.tests_button.clicked.connect(self.run_project_tests)
+        tools_row.addWidget(self.tests_button)
+
+        self.lint_button = QPushButton("ANALIZAR SINTAXIS")
+        self.lint_button.clicked.connect(self.analyze_syntax)
+        tools_row.addWidget(self.lint_button)
+
+        self.install_button = QPushButton("INSTALAR PAQUETE (.venv)")
+        self.install_button.clicked.connect(self.install_dependency)
+        tools_row.addWidget(self.install_button)
+        layout.addLayout(tools_row)
+
+        self.tool_output = QTextEdit()
+        self.tool_output.setReadOnly(True)
+        self.tool_output.setMaximumHeight(120)
+        self.tool_output.setPlaceholderText("Salida de terminal controlada y pruebas...")
+        layout.addWidget(self.tool_output)
+
         layout.addWidget(QLabel("PROPUESTAS GENERADAS POR EL AGENTE"))
 
         self.proposals_list = QListWidget()
-        self.proposals_list.setMaximumHeight(110)
+        self.proposals_list.setMaximumHeight(95)
         self.proposals_list.itemClicked.connect(self.load_proposal)
         layout.addWidget(self.proposals_list)
 
@@ -118,8 +158,12 @@ class AgentPanel(QWidget):
         enabled = not busy
         self.run_button.setEnabled(enabled)
         self.propose_button.setEnabled(enabled)
+        self.diagnose_button.setEnabled(enabled)
+        self.exec_button.setEnabled(enabled)
+        self.tests_button.setEnabled(enabled)
+        self.install_button.setEnabled(enabled)
 
-    def _start_worker(self, mode):
+    def _start_worker(self, mode, payload=None, approved=False):
         if self.worker and self.worker.isRunning():
             return
 
@@ -132,7 +176,7 @@ class AgentPanel(QWidget):
             )
             return
 
-        if not task:
+        if mode in ("analyze", "propose") and not task:
             return
 
         self._set_busy(True)
@@ -141,6 +185,13 @@ class AgentPanel(QWidget):
             self.proposals_list.clear()
             self.output.setPlainText("Generando propuesta de cambios...")
             self.status.setText("PROPONIENDO CAMBIOS...")
+        elif mode == "diagnose":
+            self.proposals_list.clear()
+            self.output.setPlainText("Diagnosticando errores y preparando corrección...")
+            self.status.setText("DIAGNOSTICANDO...")
+        elif mode in ("run_tests", "run_command", "install_package"):
+            self.tool_output.setPlainText("Ejecutando en entorno controlado...")
+            self.status.setText("EJECUTANDO HERRAMIENTA...")
         else:
             self.output.setPlainText("Analizando proyecto...")
             self.status.setText("ANALIZANDO...")
@@ -149,11 +200,14 @@ class AgentPanel(QWidget):
             workspace,
             task,
             self.provider_getter(),
-            mode=mode
+            mode=mode,
+            payload=payload,
+            approved=approved,
         )
 
         self.worker.completed.connect(self.on_completed)
         self.worker.proposed.connect(self.on_proposed)
+        self.worker.tool_finished.connect(self.on_tool_finished)
         self.worker.failed.connect(self.on_failed)
         self.worker.finished.connect(lambda: self._set_busy(False))
 
@@ -164,6 +218,123 @@ class AgentPanel(QWidget):
 
     def propose_changes(self):
         self._start_worker("propose")
+
+    def diagnose_and_fix(self):
+        err_text = self.last_tool_output.strip() or self.task.toPlainText().strip()
+        if not err_text:
+            QMessageBox.warning(
+                self,
+                "MINATO",
+                "Ejecuta primero pruebas/análisis o describe el error en la tarea."
+            )
+            return
+        self._start_worker("diagnose", payload={"error_output": err_text})
+
+    def run_project_tests(self):
+        workspace = self.workspace_getter()
+        if not workspace:
+            QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "AUTORIZAR PRUEBAS",
+            "¿Ejecutar las pruebas del proyecto dentro del workspace?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes
+        )
+        if answer == QMessageBox.Yes:
+            self._start_worker("run_tests", approved=True)
+
+    def run_controlled_command(self):
+        workspace = self.workspace_getter()
+        cmd = self.command_input.text().strip()
+        if not workspace:
+            QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
+            return
+        if not cmd:
+            return
+
+        answer = QMessageBox.question(
+            self,
+            "AUTORIZAR COMANDO",
+            f"¿Ejecutar comando controlado en el proyecto?\n\n{cmd}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        if answer == QMessageBox.Yes:
+            self._start_worker("run_command", payload={"command": cmd}, approved=True)
+
+    def install_dependency(self):
+        workspace = self.workspace_getter()
+        if not workspace:
+            QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
+            return
+
+        pkg, ok = QInputDialog.getText(
+            self,
+            "Instalar dependencia (.venv)",
+            "Nombre del paquete (ej: requests o pytest==8.3.0):"
+        )
+        if not ok or not pkg.strip():
+            return
+
+        pkg = pkg.strip()
+        answer = QMessageBox.question(
+            self,
+            "AUTORIZAR INSTALACIÓN",
+            f"¿Instalar '{pkg}' en el entorno virtual?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        if answer == QMessageBox.Yes:
+            self._start_worker("install_package", payload={"package": pkg}, approved=True)
+
+    def analyze_syntax(self):
+        workspace = self.workspace_getter()
+        if not workspace:
+            QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
+            return
+
+        try:
+            tools = AgentTools(workspace)
+            report = tools.analyze_code()
+            if report["ok"]:
+                text = f"Análisis sintáctico OK: {report['checked_files']} archivos Python verificados."
+                self.status.setText("SINTAXIS OK")
+            else:
+                lines = [
+                    f"Problemas detectados ({len(report['issues'])}/{report['checked_files']} archivos):"
+                ]
+                for issue in report["issues"]:
+                    lines.append(
+                        f"- {issue['file']}:{issue['line']}: {issue['message']}"
+                    )
+                text = "\n".join(lines)
+                self.status.setText("ERRORES DE SINTAXIS DETECTADOS")
+
+            self.last_tool_output = text
+            self.tool_output.setPlainText(text)
+        except Exception as error:
+            self.on_failed(str(error))
+
+    def on_tool_finished(self, result):
+        rc = result.get("returncode", -1)
+        duration = result.get("duration_ms", 0)
+        cmd = result.get("command", "")
+        stdout = (result.get("stdout") or "").strip()
+        stderr = (result.get("stderr") or "").strip()
+
+        parts = [f"$ {cmd} (rc={rc}, {duration} ms)"]
+        if stdout:
+            parts.append("STDOUT:\n" + stdout)
+        if stderr:
+            parts.append("STDERR:\n" + stderr)
+
+        text = "\n\n".join(parts)
+        self.last_tool_output = text
+        self.tool_output.setPlainText(text)
+        self.status.setText("HERRAMIENTA OK" if result.get("ok") else f"ERROR EN COMANDO (rc={rc})")
 
     def on_completed(self, result):
         self.output.setPlainText(str(result))
@@ -213,6 +384,7 @@ class AgentPanel(QWidget):
 
     def on_failed(self, error):
         self.output.setPlainText("ERROR:\n" + str(error))
+        self.tool_output.setPlainText("ERROR:\n" + str(error))
         self.status.setText("ERROR")
 
     def refresh_history(self):

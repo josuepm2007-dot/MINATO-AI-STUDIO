@@ -10,6 +10,7 @@ from app.core.logger import get_logger
 from app.core.router import AIRouter
 from app.agents.permissions import AgentPermissions
 from app.agents.change_preview import ChangePreview
+from app.agents.tools import AgentTools
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -333,6 +334,104 @@ PROYECTO:
             "provider": result.get("provider", ""),
             "model": result.get("model", ""),
             "raw_response": result["response"],
+            "changes": validated,
+        }
+
+    def diagnose_and_fix(self, error_output, task="", provider=None):
+        self.permissions.check("read")
+        tools = AgentTools(self.workspace, self.permissions)
+        static_report = tools.analyze_code()
+
+        hint = f"{task}\n{error_output}"
+        files = self.select_relevant_files(hint, max_files=20)
+        tree = [entry["path"] for entry in self.explore_project(max_entries=150)]
+
+        context = json.dumps(
+            {
+                "tree": tree,
+                "static_analysis": static_report,
+                "files": files,
+            },
+            ensure_ascii=False,
+            indent=2
+        )
+
+        messages = [
+            {
+                "role": "system",
+                "content": """
+Eres el agente de diagnóstico y corrección de MINATO AI STUDIO.
+Analiza el error reportado, el análisis estático y el código fuente del proyecto.
+Responde ÚNICAMENTE con un objeto JSON válido con esta estructura exacta:
+{
+  "summary": "Diagnóstico de la causa raíz y corrección propuesta",
+  "changes": [
+    {
+      "path": "ruta/relativa.py",
+      "action": "modify",
+      "reason": "Qué corrige este cambio",
+      "content": "Contenido completo corregido del archivo"
+    }
+  ]
+}
+Reglas:
+- No inventes archivos ni funciones.
+- Usa únicamente rutas relativas dentro del proyecto.
+"""
+            },
+            {
+                "role": "user",
+                "content": f"""
+ERROR / SALIDA DE PRUEBAS:
+{error_output}
+
+OBJETIVO ADICIONAL:
+{task}
+
+PROYECTO:
+{context}
+"""
+            }
+        ]
+
+        result = self.router.ask(messages, preferred=provider)
+        parsed = self._extract_json_block(result["response"])
+        raw_changes = parsed.get("changes", [])
+        if not isinstance(raw_changes, list):
+            raw_changes = []
+
+        validated = []
+        for item in raw_changes:
+            if not isinstance(item, dict):
+                continue
+            rel_path = str(item.get("path", "")).strip()
+            action = str(item.get("action", "modify")).strip().lower()
+            content = item.get("content")
+            reason = str(item.get("reason", "")).strip()
+            if not rel_path or not isinstance(content, str):
+                continue
+            target = self.safe_path(rel_path)
+            if action == "create" and not target.exists():
+                validated.append({
+                    "path": rel_path,
+                    "action": "create",
+                    "reason": reason,
+                    "content": content,
+                })
+            elif target.is_file():
+                validated.append({
+                    "path": rel_path,
+                    "action": "modify",
+                    "reason": reason,
+                    "content": content,
+                })
+
+        self.logger.info("Diagnóstico asistido completado (%d correcciones)", len(validated))
+        return {
+            "summary": str(parsed.get("summary", "")).strip(),
+            "provider": result.get("provider", ""),
+            "model": result.get("model", ""),
+            "static_analysis": static_report,
             "changes": validated,
         }
 
