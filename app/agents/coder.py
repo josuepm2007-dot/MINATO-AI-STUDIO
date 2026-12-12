@@ -7,6 +7,7 @@ from pathlib import Path
 
 from app.core.router import AIRouter
 from app.agents.permissions import AgentPermissions
+from app.agents.change_preview import ChangePreview
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -145,6 +146,29 @@ ARCHIVOS DEL PROYECTO:
             "original_hash": hashlib.sha256(original).hexdigest(),
             "new_content": new_content
         }
+
+    def preview_change(self, change):
+        self.permissions.check("read")
+        target = self.safe_path(change["path"])
+
+        if not target.is_file():
+            raise FileNotFoundError("Archivo inexistente.")
+
+        original = target.read_bytes()
+        current_hash = hashlib.sha256(original).hexdigest()
+
+        if current_hash != change["original_hash"]:
+            raise RuntimeError("El archivo cambió desde que se preparó.")
+
+        new_content = change["new_content"]
+        if not isinstance(new_content, str):
+            raise TypeError("El nuevo contenido debe ser texto.")
+
+        return ChangePreview.generate(
+            original.decode("utf-8"),
+            new_content,
+            target.name
+        )
 
     def apply_change(self, change, approved=False):
         self.permissions.check('write')
