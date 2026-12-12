@@ -1,24 +1,8 @@
 import sys
-import os
-import json
-import sqlite3
-import urllib.request
-import urllib.error
-import shutil
 from pathlib import Path
-from datetime import datetime
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from app.agents.agent_panel import AgentPanel
-from app.workspace.rollback import RollbackManager
-from app.workspace.manager import WorkspaceManager
-from app.providers.provider_manager import ProviderManager
-from app.core.router import AIRouter
-from app.core.conversations import ConversationManager
-from app.core.settings import PATHS
-from app.ui.theme import MINATO_DARK_THEME
-
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTextEdit, QLineEdit, QTabWidget,
@@ -26,17 +10,19 @@ from PySide6.QtWidgets import (
     QSplitter, QProgressBar
 )
 
-ROOT = Path(__file__).resolve().parent.parent
-CONFIG = ROOT / "config"
-DATA = ROOT / "data"
-BACKUPS = ROOT / "backups"
+from app.agents.agent_panel import AgentPanel
+from app.core.conversations import ConversationManager
+from app.core.router import AIRouter
+from app.core.settings import PATHS, load_json as load_config_json
+from app.providers.provider_manager import ProviderManager
+from app.ui.theme import MINATO_DARK_THEME
+from app.workspace.manager import WorkspaceManager
+from app.workspace.rollback import RollbackManager
 
-for folder in (CONFIG, DATA, BACKUPS):
-    folder.mkdir(parents=True, exist_ok=True)
+for _folder in (PATHS["config"], PATHS["data"], PATHS["backups"], PATHS["logs"]):
+    _folder.mkdir(parents=True, exist_ok=True)
 
-PROVIDERS_FILE = CONFIG / "providers.json"
-WORKSPACE_FILE = CONFIG / "workspace.json"
-DATABASE = DATA / "minato.db"
+DATABASE = PATHS["data"] / "minato.db"
 
 DEFAULT_PROVIDERS = {
     "OpenAI": {
@@ -62,29 +48,14 @@ DEFAULT_PROVIDERS = {
 }
 
 
-def load_json(path, default):
-    if path.exists():
-        try:
-            return json.loads(path.read_text())
-        except Exception:
-            pass
-    return default.copy()
+def _load_providers():
+    loaded = load_config_json("providers.json", None)
+    if isinstance(loaded, dict) and loaded:
+        return loaded
+    return {k: v.copy() for k, v in DEFAULT_PROVIDERS.items()}
 
 
-def save_json(path, data):
-    path.write_text(json.dumps(data, indent=4, ensure_ascii=False))
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
-providers = load_json(PROVIDERS_FILE, DEFAULT_PROVIDERS)
-workspace = load_json(WORKSPACE_FILE, {"path": ""})
-
-
-def init_database():
-    ConversationManager(DATABASE).init_database()
+providers = _load_providers()
 
 
 class AIWorker(QThread):
@@ -195,7 +166,7 @@ class MainWindow(QMainWindow):
                 self.provider_badge.setText("IA: sin proveedores activos")
 
         if hasattr(self, "workspace_badge"):
-            active = workspace.get("path")
+            active = self.workspace_manager.get_active_path()
             if active:
                 self.workspace_badge.setText(f"Proyecto: {Path(active).name}")
             else:
@@ -587,7 +558,7 @@ class MainWindow(QMainWindow):
         left.addLayout(proj_buttons)
 
         self.workspace_label = QLabel(
-            workspace.get("path") or "Ninguna carpeta autorizada"
+            self.workspace_manager.get_active_path() or "Ninguna carpeta autorizada"
         )
         self.workspace_label.setWordWrap(True)
         left.addWidget(self.workspace_label)
@@ -643,7 +614,6 @@ class MainWindow(QMainWindow):
             return
 
         active = self.workspace_manager.get_active_path()
-        workspace["path"] = active
         projects = self.workspace_manager.list_projects()
 
         self.project_combo.blockSignals(True)
@@ -664,11 +634,10 @@ class MainWindow(QMainWindow):
         if index < 0:
             return
         folder = self.project_combo.itemData(index)
-        if not folder or folder == workspace.get("path"):
+        if not folder or folder == self.workspace_manager.get_active_path():
             return
         try:
-            active = self.workspace_manager.switch_project(folder)
-            workspace["path"] = active
+            self.workspace_manager.switch_project(folder)
             self.current_file = None
             self.current_file_label.setText("Sin archivo abierto")
             self.editor.clear()
@@ -684,8 +653,7 @@ class MainWindow(QMainWindow):
         active = self.workspace_manager.get_active_path()
         if not active:
             return
-        new_active = self.workspace_manager.remove_project(active)
-        workspace["path"] = new_active
+        self.workspace_manager.remove_project(active)
         self.current_file = None
         self.current_file_label.setText("Sin archivo abierto")
         self.editor.clear()
@@ -708,7 +676,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Seguridad Workspace", str(error))
             return
 
-        workspace["path"] = active
+        # Proyecto activo gestionado por WorkspaceManager
         self.current_file = None
         self.current_file_label.setText("Sin archivo abierto")
         self.editor.clear()
@@ -733,7 +701,7 @@ class MainWindow(QMainWindow):
     def refresh_files(self):
         self.file_list.clear()
 
-        base = workspace.get("path")
+        base = self.workspace_manager.get_active_path()
         if not base or not Path(base).is_dir():
             return
 
@@ -747,7 +715,7 @@ class MainWindow(QMainWindow):
     def open_file(self, item):
         rel = item.text()
         try:
-            content = self.workspace_manager.read_file(rel, workspace_path=workspace.get("path"))
+            content = self.workspace_manager.read_file(rel, workspace_path=self.workspace_manager.get_active_path())
         except Exception as error:
             QMessageBox.warning(self, "Archivo", str(error))
             return
@@ -757,7 +725,7 @@ class MainWindow(QMainWindow):
         self.editor.setPlainText(content)
 
     def create_workspace_file(self):
-        base = workspace.get("path")
+        base = self.workspace_manager.get_active_path()
         if not base:
             QMessageBox.warning(self, "MINATO", "Autoriza primero una carpeta.")
             return
@@ -794,7 +762,7 @@ class MainWindow(QMainWindow):
         if not self.current_file:
             return
 
-        base = workspace.get("path")
+        base = self.workspace_manager.get_active_path()
         answer = QMessageBox.question(
             self,
             "Confirmar modificación",
@@ -831,7 +799,7 @@ class MainWindow(QMainWindow):
 
     def build_agent_tab(self):
         panel = AgentPanel(
-            lambda: workspace.get("path"),
+            lambda: self.workspace_manager.get_active_path(),
             lambda: self.provider_combo.currentText(),
             on_workspace_changed=self._on_agent_workspace_changed
         )
@@ -867,7 +835,7 @@ class MainWindow(QMainWindow):
     def refresh_backups(self):
         self.backup_list.clear()
 
-        base = workspace.get("path")
+        base = self.workspace_manager.get_active_path()
         if not base or not Path(base).is_dir():
             return
 
@@ -886,11 +854,11 @@ class MainWindow(QMainWindow):
         if not selected:
             return
 
-        base = workspace.get("path")
+        base = self.workspace_manager.get_active_path()
         if not base:
             return
 
-        backup = BACKUPS / selected.text()
+        backup = PATHS["backups"] / selected.text()
 
         answer = QMessageBox.warning(
             self,
@@ -931,10 +899,10 @@ class MainWindow(QMainWindow):
         header.setStyleSheet("font-size:16px;font-weight:bold;color:#38bdf8;")
         layout.addWidget(header)
 
-        layout.addWidget(QLabel(f"Directorio raíz: {ROOT}"))
+        layout.addWidget(QLabel(f"Directorio raíz: {PATHS['root']}"))
         layout.addWidget(QLabel(f"Configuración: {PATHS['config']}"))
         layout.addWidget(QLabel(f"Base de datos: {DATABASE}"))
-        layout.addWidget(QLabel(f"Backups: {BACKUPS}"))
+        layout.addWidget(QLabel(f"Backups: {PATHS['backups']}"))
         layout.addWidget(QLabel(f"Logs: {PATHS['logs']}"))
 
         actions = QHBoxLayout()
@@ -955,7 +923,7 @@ class MainWindow(QMainWindow):
 
 
 if __name__ == "__main__":
-    init_database()
+    ConversationManager(DATABASE).init_database()
 
     app = QApplication(sys.argv)
     app.setApplicationName("MINATO AI STUDIO")

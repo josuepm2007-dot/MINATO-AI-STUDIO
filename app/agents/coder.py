@@ -19,6 +19,18 @@ IGNORED_DIRS = {
     ".git", ".venv", "__pycache__",
     "node_modules", "dist", "build", ".pytest_cache", ".mypy_cache"
 }
+SENSITIVE_FILENAMES = {
+    ".env",
+    ".env.local",
+    ".env.production",
+    ".env.development",
+    "providers.json",
+    "secrets.json",
+    "credentials.json",
+    "id_rsa",
+    "id_ed25519",
+}
+SENSITIVE_SUFFIXES = (".pem", ".key")
 
 
 class CodingAgent:
@@ -37,6 +49,8 @@ class CodingAgent:
 
         if relative.is_absolute():
             raise PermissionError("No se permiten rutas absolutas.")
+        if not relative.parts:
+            raise ValueError("Ruta vacía.")
 
         candidate = self.workspace / relative
 
@@ -46,6 +60,8 @@ class CodingAgent:
                 if part == "..":
                     raise PermissionError("No se permiten rutas relativas ascendentes.")
                 continue
+            if part == ".git":
+                raise PermissionError("Acceso restringido al directorio .git.")
 
             current = current / part
 
@@ -56,6 +72,14 @@ class CodingAgent:
 
         if not target.is_relative_to(self.workspace):
             raise PermissionError("Ruta fuera del proyecto.")
+
+        name_lower = target.name.lower()
+        if (
+            target.name in SENSITIVE_FILENAMES
+            or name_lower.startswith(".env.")
+            or name_lower.endswith(SENSITIVE_SUFFIXES)
+        ):
+            raise PermissionError(f"Archivo sensible protegido: {target.name}")
 
         return target
 
