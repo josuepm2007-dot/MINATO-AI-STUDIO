@@ -22,13 +22,29 @@ class CodingAgent:
             raise ValueError("El proyecto no existe.")
 
     def safe_path(self, relative):
-        target = (self.workspace / relative).resolve()
+        relative = Path(relative)
+
+        if relative.is_absolute():
+            raise PermissionError("No se permiten rutas absolutas.")
+
+        candidate = self.workspace / relative
+
+        current = self.workspace
+        for part in relative.parts:
+            if part in ("", ".", ".."):
+                if part == "..":
+                    raise PermissionError("No se permiten rutas relativas ascendentes.")
+                continue
+
+            current = current / part
+
+            if current.is_symlink():
+                raise PermissionError("No se permiten enlaces simbólicos.")
+
+        target = candidate.resolve()
 
         if not target.is_relative_to(self.workspace):
             raise PermissionError("Ruta fuera del proyecto.")
-
-        if target.is_symlink():
-            raise PermissionError("No se permiten enlaces simbólicos.")
 
         return target
 
