@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+config/providers.json
+data/
+backups/
+logs/
+.env
