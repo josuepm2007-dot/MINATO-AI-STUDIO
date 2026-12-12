@@ -1,8 +1,11 @@
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
 config/providers.json
+.env
+.env.*
 data/
 backups/
 logs/
-.env
+.pytest_cache/
+.mypy_cache/
