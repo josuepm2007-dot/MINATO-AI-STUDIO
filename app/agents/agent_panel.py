@@ -1,10 +1,12 @@
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton,
-    QTextEdit, QMessageBox, QLineEdit, QHBoxLayout
+    QTextEdit, QMessageBox, QLineEdit, QHBoxLayout,
+    QListWidget, QListWidgetItem
 )
 
 from app.agents.agent_worker import AgentWorker
 from app.agents.coder import CodingAgent
+from app.workspace.rollback import RollbackManager
 
 
 class AgentPanel(QWidget):
@@ -78,6 +80,23 @@ class AgentPanel(QWidget):
         self.status = QLabel("MINATO AI STUDIO | LISTO")
         layout.addWidget(self.status)
 
+        layout.addWidget(QLabel("HISTORIAL DE MODIFICACIONES"))
+
+        history_buttons = QHBoxLayout()
+
+        self.refresh_history_button = QPushButton("ACTUALIZAR HISTORIAL")
+        self.refresh_history_button.clicked.connect(self.refresh_history)
+        history_buttons.addWidget(self.refresh_history_button)
+
+        self.restore_button = QPushButton("RESTAURAR BACKUP")
+        self.restore_button.clicked.connect(self.restore_backup)
+        history_buttons.addWidget(self.restore_button)
+
+        layout.addLayout(history_buttons)
+
+        self.history_list = QListWidget()
+        layout.addWidget(self.history_list)
+
     # ---------------------------------
     # ANALIZAR PROYECTO
     # ---------------------------------
@@ -124,6 +143,83 @@ class AgentPanel(QWidget):
     # ---------------------------------
     # PREPARAR MODIFICACIÓN
     # ---------------------------------
+
+    def refresh_history(self):
+        workspace = self.workspace_getter()
+
+        self.history_list.clear()
+
+        if not workspace:
+            QMessageBox.warning(
+                self, "MINATO", "Autoriza primero una carpeta."
+            )
+            return
+
+        try:
+            self.rollback_manager = RollbackManager(workspace)
+
+            for record in self.rollback_manager.list_backups():
+                label = (
+                    f"{record['timestamp']} | "
+                    f"{record['relative_path']} | "
+                    f"{record['size']} bytes"
+                )
+                item = QListWidgetItem(label)
+                item.setData(256, record["path"])
+                self.history_list.addItem(item)
+
+            self.status.setText(
+                f"BACKUPS ENCONTRADOS: {self.history_list.count()}"
+            )
+
+        except Exception as error:
+            QMessageBox.critical(self, "HISTORIAL", str(error))
+
+    def restore_backup(self):
+        item = self.history_list.currentItem()
+
+        if item is None:
+            QMessageBox.warning(
+                self, "MINATO", "Selecciona un backup."
+            )
+            return
+
+        workspace = self.workspace_getter()
+        if not workspace:
+            return
+
+        backup_path = item.data(256)
+
+        answer = QMessageBox.question(
+            self,
+            "RESTAURAR BACKUP",
+            "¿Restaurar esta versión?
+
+"
+            "El archivo actual será respaldado antes de restaurarlo.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+
+        if answer != QMessageBox.Yes:
+            return
+
+        try:
+            manager = RollbackManager(workspace)
+            result = manager.restore(backup_path, approved=True)
+
+            QMessageBox.information(
+                self,
+                "MINATO",
+                "Restauración completada.\n\n"
+                f"Archivo: {result['restored']}\n"
+                f"Copia de seguridad: {result['safety_backup']}"
+            )
+
+            self.refresh_history()
+
+        except Exception as error:
+            QMessageBox.critical(self, "ERROR AL RESTAURAR", str(error))
 
     def preview_change(self):
         workspace = self.workspace_getter()
