@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { RefreshCw, RotateCcw } from 'lucide-react';
 import type { BackupEntry } from '../types';
+import { readJsonResponse } from '../utils/http';
 
 interface RollbackTabProps {
   backups: BackupEntry[];
@@ -38,8 +39,10 @@ export function RollbackTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ backupId: selectedId, approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error restaurando backup.');
+      const data = await readJsonResponse<{ restored: string }>(
+        res,
+        'Error restaurando backup.'
+      );
       await onAlert('Minato AI', `Archivo restaurado:\n${data.restored}`);
       await onRefresh();
       await onRefreshWorkspace();

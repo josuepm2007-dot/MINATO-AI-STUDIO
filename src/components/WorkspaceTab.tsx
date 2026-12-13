@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { OperationLog, WorkspaceFile, WorkspaceProject } from '../types';
+import { readJsonResponse } from '../utils/http';
 
 interface WorkspaceTabProps {
   activePath: string;
@@ -110,8 +111,7 @@ export function WorkspaceTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ folderPath }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error cambiando proyecto.');
+      await readJsonResponse(res, 'Error cambiando proyecto.');
       setCurrentFile(null);
       setEditorText('');
       setSavedText('');
@@ -137,8 +137,7 @@ export function WorkspaceTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sandboxName: name.trim() }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error creando proyecto.');
+      await readJsonResponse(res, 'Error creando proyecto.');
       setCurrentFile(null);
       setEditorText('');
       setSavedText('');
@@ -171,8 +170,10 @@ export function WorkspaceTab({
       const res = await fetch(
         `/api/workspace/file?path=${encodeURIComponent(relPath)}`
       );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'No se pudo abrir.');
+      const data = await readJsonResponse<{ content: string }>(
+        res,
+        'No se pudo abrir.'
+      );
       setCurrentFile(relPath);
       setEditorText(data.content);
       setSavedText(data.content);
@@ -208,8 +209,7 @@ export function WorkspaceTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: cleanRel, content: '', approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error creando archivo.');
+      await readJsonResponse(res, 'Error creando archivo.');
       setCurrentFile(cleanRel);
       setEditorText('');
       setSavedText('');
@@ -238,8 +238,10 @@ export function WorkspaceTab({
           approved: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error guardando archivo.');
+      const data = await readJsonResponse<{ backup?: string }>(
+        res,
+        'Error guardando archivo.'
+      );
       setSavedText(editorText);
       await onAlert('Minato AI', `Archivo guardado.\nBackup:\n${data.backup}`);
       await onRefresh(filter);
@@ -260,8 +262,10 @@ export function WorkspaceTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: cmd, approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error git.');
+      const data = await readJsonResponse<{ stdout?: string; stderr?: string }>(
+        res,
+        'Error git.'
+      );
       const out = (data.stdout || data.stderr || '(sin cambios)').trim();
       await onAlert(cmd, out.slice(0, 3500));
     } catch (err: unknown) {

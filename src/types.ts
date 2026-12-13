@@ -13,12 +13,26 @@ export type ProviderType =
   | 'anthropic'
   | 'ollama';
 
+export interface BackupKeyEntry {
+  label: string;
+  key: string;
+  exhausted?: boolean;
+}
+
+export interface PublicBackupKey {
+  label: string;
+  keyPreview: string;
+  exhausted: boolean;
+}
+
 export interface PublicProvider {
   name: string;
   type: ProviderType;
   url: string;
   model: string;
   hasKey: boolean;
+  keyPreview?: string;
+  backupKeys?: PublicBackupKey[];
   enabled: boolean;
   priority: number;
   source: 'env' | 'session';
@@ -28,10 +42,14 @@ export interface ProviderPreset {
   type: ProviderType;
   url: string;
   model: string;
+  tier: 'free' | 'paid';
+  billingNote: string;
+  keyUrl: string;
+  keyLabel: string;
 }
 
 export interface Conversation {
-  id: number;
+  id: string;
   title: string;
   created_at: string;
   updated_at: string;
@@ -101,8 +119,8 @@ export interface FormatRegistrySnapshot {
 }
 
 export interface ChatMessage {
-  id: number;
-  conversation_id: number;
+  id: string;
+  conversation_id: string;
   role: 'user' | 'assistant';
   content: string;
   provider: string;

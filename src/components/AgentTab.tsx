@@ -14,6 +14,8 @@ import type {
   ProposalItem,
   ToolRunResult,
 } from '../types';
+import { readJsonResponse } from '../utils/http';
+import { isQuotaOrKeyErrorMessage } from '../utils/providerStorage';
 
 interface AgentTabProps {
   activeProjectPath: string;
@@ -28,6 +30,7 @@ interface AgentTabProps {
   ) => Promise<boolean>;
   onAlert: (title: string, message: string) => Promise<void>;
   onBusyChange: (busy: boolean) => void;
+  onKeyError?: (providerName: string, reason: string) => void;
 }
 
 export function AgentTab({
@@ -39,6 +42,7 @@ export function AgentTab({
   onConfirm,
   onAlert,
   onBusyChange,
+  onKeyError,
 }: AgentTabProps) {
   const [task, setTask] = useState('');
   const [agentOutput, setAgentOutput] = useState('');
@@ -80,17 +84,22 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task, provider: selectedProvider || undefined }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error en análisis.');
+      const data = await readJsonResponse<{
+        provider: string;
+        model?: string;
+        response: string;
+      }>(res, 'Error en análisis.');
       setAgentOutput(
         `[${data.provider}${data.model ? ` · ${data.model}` : ''}]\n\n${data.response}`
       );
       setStatus('Análisis completado');
     } catch (err: unknown) {
-      setAgentOutput(
-        `Error:\n${err instanceof Error ? err.message : String(err)}`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgentOutput(`Error:\n${msg}`);
       setStatus('Error');
+      if (onKeyError && isQuotaOrKeyErrorMessage(msg)) {
+        onKeyError(selectedProvider || 'Groq', msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -109,8 +118,12 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ task, provider: selectedProvider || undefined }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error al proponer.');
+      const data = await readJsonResponse<{
+        provider: string;
+        model?: string;
+        summary?: string;
+        changes?: ProposalItem[];
+      }>(res, 'Error al proponer.');
       const items: ProposalItem[] = data.changes || [];
       setProposals(items);
       const header = data.model
@@ -130,10 +143,12 @@ export function AgentTab({
       setAgentOutput(lines.join('\n'));
       setStatus(`Propuestas listas: ${items.length}`);
     } catch (err: unknown) {
-      setAgentOutput(
-        `Error:\n${err instanceof Error ? err.message : String(err)}`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgentOutput(`Error:\n${msg}`);
       setStatus('Error');
+      if (onKeyError && isQuotaOrKeyErrorMessage(msg)) {
+        onKeyError(selectedProvider || 'Groq', msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -164,8 +179,12 @@ export function AgentTab({
           provider: selectedProvider || undefined,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error en diagnóstico.');
+      const data = await readJsonResponse<{
+        provider: string;
+        model?: string;
+        summary?: string;
+        changes?: ProposalItem[];
+      }>(res, 'Error en diagnóstico.');
       const items: ProposalItem[] = data.changes || [];
       setProposals(items);
       const lines = [
@@ -179,10 +198,12 @@ export function AgentTab({
       setAgentOutput(lines.join('\n'));
       setStatus(`Propuestas listas: ${items.length}`);
     } catch (err: unknown) {
-      setAgentOutput(
-        `Error:\n${err instanceof Error ? err.message : String(err)}`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgentOutput(`Error:\n${msg}`);
       setStatus('Error');
+      if (onKeyError && isQuotaOrKeyErrorMessage(msg)) {
+        onKeyError(selectedProvider || 'Groq', msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -213,8 +234,12 @@ export function AgentTab({
           approvedExec: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error en ciclo autónomo.');
+      const data = await readJsonResponse<{
+        ok: boolean;
+        steps?: unknown[];
+        applied?: Array<{ modified: string; backup?: string | null }>;
+        final_tests?: { stdout?: string; stderr?: string };
+      }>(res, 'Error en ciclo autónomo.');
       const lines = [
         `Ciclo autónomo finalizado · Tests: ${data.ok ? 'OK' : 'Con errores'}`,
         ...(data.steps || []).map((s: unknown) => `- ${JSON.stringify(s)}`),
@@ -236,10 +261,12 @@ export function AgentTab({
         await onRefreshBackups();
       }
     } catch (err: unknown) {
-      setAgentOutput(
-        `Error:\n${err instanceof Error ? err.message : String(err)}`
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      setAgentOutput(`Error:\n${msg}`);
       setStatus('Error');
+      if (onKeyError && isQuotaOrKeyErrorMessage(msg)) {
+        onKeyError(selectedProvider || 'Groq', msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -276,8 +303,10 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: commandInput.trim(), approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error ejecutando comando.');
+      const data = await readJsonResponse<ToolRunResult>(
+        res,
+        'Error ejecutando comando.'
+      );
       formatToolResult(data);
     } catch (err: unknown) {
       setToolOutput(
@@ -305,8 +334,10 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error ejecutando tests.');
+      const data = await readJsonResponse<ToolRunResult>(
+        res,
+        'Error ejecutando tests.'
+      );
       formatToolResult(data);
     } catch (err: unknown) {
       setToolOutput(
@@ -323,8 +354,11 @@ export function AgentTab({
     setLoading(true);
     try {
       const res = await fetch('/api/agent/analyze-syntax', { method: 'POST' });
-      const report = await res.json();
-      if (!res.ok) throw new Error(report.error || 'Error analizando sintaxis.');
+      const report = await readJsonResponse<{
+        ok: boolean;
+        checked_files: number;
+        issues: Array<{ file: string; line: number; message: string }>;
+      }>(res, 'Error analizando sintaxis.');
       if (report.ok) {
         setToolOutput(
           `Análisis sintáctico OK: ${report.checked_files} archivo(s) verificados.`
@@ -372,8 +406,10 @@ export function AgentTab({
           action,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error al generar diff.');
+      const data = await readJsonResponse<{
+        diff?: string;
+        change: PreparedChange;
+      }>(res, 'Error al generar diff.');
       if (!data.diff) {
         setDiffText('No existen diferencias.');
         setStatus('Sin cambios');
@@ -414,8 +450,10 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ change: pendingChange, approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error al aplicar cambio.');
+      const data = await readJsonResponse<{
+        modified: string;
+        backup?: string | null;
+      }>(res, 'Error al aplicar cambio.');
       const backupLine = data.backup
         ? `Backup: ${data.backup}`
         : 'Archivo nuevo creado.';
@@ -455,8 +493,10 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ changes: proposals, approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error aplicando cambios.');
+      const data = await readJsonResponse<{ results: unknown[] }>(
+        res,
+        'Error aplicando cambios.'
+      );
       await onAlert(
         'Minato AI',
         `Se aplicaron correctamente ${data.results.length} archivo(s).`
@@ -493,8 +533,10 @@ export function AgentTab({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ backupId: selectedBackupId, approved: true }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Error al restaurar.');
+      const data = await readJsonResponse<{
+        restored: string;
+        safety_backup: string;
+      }>(res, 'Error al restaurar.');
       await onAlert(
         'Minato AI',
         `Restauración completada.\n\nArchivo: ${data.restored}\nCopia de seguridad: ${data.safety_backup}`

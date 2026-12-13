@@ -5,11 +5,24 @@ export type ProviderType =
   | 'anthropic'
   | 'ollama';
 
+export interface BackupKeyEntry {
+  label: string;
+  key: string;
+  exhausted?: boolean;
+}
+
+export interface PublicBackupKey {
+  label: string;
+  keyPreview: string;
+  exhausted: boolean;
+}
+
 export interface ProviderConfig {
   type: ProviderType;
   url: string;
   model: string;
   key: string;
+  backupKeys?: BackupKeyEntry[];
   enabled: boolean;
   priority: number;
   compatible?: boolean;
@@ -21,6 +34,8 @@ export interface PublicProviderConfig {
   url: string;
   model: string;
   hasKey: boolean;
+  keyPreview?: string;
+  backupKeys?: PublicBackupKey[];
   enabled: boolean;
   priority: number;
   source: 'env' | 'session';

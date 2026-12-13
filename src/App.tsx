@@ -1,7 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   Bot,
+  Cloud,
   FolderTree,
+  LogIn,
+  LogOut,
   MessageSquare,
   Plug,
   RotateCcw,
@@ -9,17 +13,36 @@ import {
 } from 'lucide-react';
 import { AgentTab } from './components/AgentTab';
 import { ChatTab } from './components/ChatTab';
+import {
+  KeySwitchModal,
+  type KeySwitchRequest,
+} from './components/KeySwitchModal';
 import { ModalDialog, type ModalRequest } from './components/ModalDialog';
 import { ProvidersTab } from './components/ProvidersTab';
 import { RollbackTab } from './components/RollbackTab';
 import { SettingsTab } from './components/SettingsTab';
 import { WorkspaceTab } from './components/WorkspaceTab';
+import { auth, signInWithGoogle, signOutUser } from './firebase';
+import {
+  addUserMessage,
+  createUserConversation,
+  deleteUserConversation,
+  deleteUserProvider,
+  ensureUserProfile,
+  listConversationMessages,
+  listUserConversations,
+  listUserProviders,
+  renameUserConversation,
+  saveSelectedProviderPref,
+  saveUserProvider,
+} from './services/firestoreStore';
 import type {
   BackupEntry,
   ChatMessage,
   Conversation,
   OperationLog,
   ProviderPreset,
+  ProviderType,
   PublicProvider,
   SystemStatus,
   TabId,
@@ -27,6 +50,26 @@ import type {
   WorkspaceFile,
   WorkspaceProject,
 } from './types';
+import {
+  deleteLocalConversationData,
+  formatHistoryForApi,
+  loadLocalConversations,
+  loadLocalMessagesMap,
+  loadSelectedProviderLocal,
+  saveLocalConversations,
+  saveLocalMessagesForConversation,
+  saveSelectedProviderLocal,
+} from './utils/conversationStorage';
+import { readJsonResponse } from './utils/http';
+import {
+  deleteLocalProvider,
+  isQuotaOrKeyErrorMessage,
+  loadLocalProviders,
+  mergeProviderLists,
+  rotateLocalProviderKey,
+  type SavedProviderRecord,
+  upsertLocalProvider,
+} from './utils/providerStorage';
 
 const NAV_ITEMS: Array<{
   id: TabId;
@@ -46,17 +89,24 @@ export function App() {
   const [statusMessage, setStatusMessage] = useState('Listo');
   const [busy, setBusy] = useState(false);
 
+  // Firebase Auth & Cloud sync
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+
   // Providers & status
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [providers, setProviders] = useState<PublicProvider[]>([]);
   const [availableProviders, setAvailableProviders] = useState<string[]>([]);
   const [presets, setPresets] = useState<Record<string, ProviderPreset>>({});
-  const [selectedProvider, setSelectedProvider] = useState('');
+  const [selectedProvider, setSelectedProvider] = useState(() =>
+    loadSelectedProviderLocal()
+  );
 
   // Conversations & Chat
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<
-    number | null
+    string | null
   >(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatDraft, setChatDraft] = useState('');
@@ -68,8 +118,35 @@ export function App() {
   const [operations, setOperations] = useState<OperationLog[]>([]);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
 
-  // Modal state
+  // Modal & Key Switch state
   const [modal, setModal] = useState<ModalRequest | null>(null);
+  const [keySwitchModal, setKeySwitchModal] =
+    useState<KeySwitchRequest | null>(null);
+
+  // Authoritative client-side cache of saved providers (localStorage + Firestore)
+  const savedProvidersRef = useRef<SavedProviderRecord[]>(loadLocalProviders());
+  const providersSyncedRef = useRef(false);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const activeStreamTextRef = useRef('');
+  const pendingAttemptRef = useRef<{
+    conversationId: string;
+    text: string;
+    attachments: UploadedAttachment[];
+    onStreamUpdate: (info: {
+      provider: string;
+      model: string;
+      text: string;
+    }) => void;
+  } | null>(null);
+  const pendingRetryRef = useRef<{
+    text: string;
+    attachments: UploadedAttachment[];
+    onStreamUpdate: (info: {
+      provider: string;
+      model: string;
+      text: string;
+    }) => void;
+  } | null>(null);
 
   const showAlert = useCallback((title: string, message: string) => {
     return new Promise<void>((resolve) => {
@@ -135,29 +212,86 @@ export function App() {
   const refreshStatus = useCallback(async () => {
     const res = await fetch('/api/status');
     if (res.ok) {
-      setSystemStatus(await res.json());
+      setSystemStatus(
+        await readJsonResponse<SystemStatus>(res, 'Error cargando estado.')
+      );
     }
   }, []);
+
+  const pushProvidersToServer = useCallback(
+    async (records: SavedProviderRecord[]) => {
+      if (records.length === 0) {
+        providersSyncedRef.current = true;
+        return null;
+      }
+      const syncRes = await fetch('/api/providers/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ providers: records }),
+      });
+      if (!syncRes.ok) return null;
+      providersSyncedRef.current = true;
+      return readJsonResponse<{
+        providers?: PublicProvider[];
+        available?: string[];
+      }>(syncRes, 'Error sincronizando proveedores.');
+    },
+    []
+  );
 
   const refreshProviders = useCallback(async () => {
     const res = await fetch('/api/providers');
     if (!res.ok) return;
-    const data = await res.json();
+    let data = await readJsonResponse<{
+      providers?: PublicProvider[];
+      available?: string[];
+      presets?: Record<string, ProviderPreset>;
+    }>(res, 'Error cargando proveedores.');
+
+    const saved = savedProvidersRef.current;
+    const serverList = data.providers || [];
+    const serverNeedsResync = saved.some((s) => {
+      if (!s.key && s.backupKeys.length === 0) return false;
+      const match = serverList.find((sp) => sp.name === s.name);
+      return !match || (!match.hasKey && Boolean(s.key));
+    });
+
+    if (serverNeedsResync && saved.length > 0) {
+      const synced = await pushProvidersToServer(saved);
+      if (synced) {
+        data = {
+          ...data,
+          providers: synced.providers || data.providers,
+          available: synced.available || data.available,
+        };
+      }
+    } else {
+      providersSyncedRef.current = true;
+    }
+
     setProviders(data.providers || []);
     const avail: string[] = data.available || [];
     setAvailableProviders(avail);
-    setPresets(data.presets || {});
-    setSelectedProvider((prev) =>
-      prev && avail.includes(prev) ? prev : avail[0] || ''
-    );
+    if (data.presets) setPresets(data.presets);
+    setSelectedProvider((prev) => {
+      const candidate = prev || loadSelectedProviderLocal();
+      const next = candidate && avail.includes(candidate) ? candidate : avail[0] || '';
+      saveSelectedProviderLocal(next);
+      return next;
+    });
     await refreshStatus();
-  }, [refreshStatus]);
+  }, [pushProvidersToServer, refreshStatus]);
 
   const refreshWorkspace = useCallback(
     async (query = '') => {
       const res = await fetch('/api/workspace');
       if (!res.ok) return;
-      const data = await res.json();
+      const data = await readJsonResponse<{
+        activePath?: string;
+        projects?: WorkspaceProject[];
+        operations?: OperationLog[];
+        files?: WorkspaceFile[];
+      }>(res, 'Error cargando workspace.');
       setActiveProjectPath(data.activePath || '');
       setProjects(data.projects || []);
       setOperations(data.operations || []);
@@ -166,7 +300,10 @@ export function App() {
           `/api/workspace/files?q=${encodeURIComponent(query)}`
         );
         if (fRes.ok) {
-          const fData = await fRes.json();
+          const fData = await readJsonResponse<{ files?: WorkspaceFile[] }>(
+            fRes,
+            'Error filtrando archivos.'
+          );
           setWorkspaceFiles(fData.files || []);
         }
       } else {
@@ -180,52 +317,245 @@ export function App() {
   const refreshBackups = useCallback(async () => {
     const res = await fetch('/api/backups');
     if (res.ok) {
-      const data = await res.json();
+      const data = await readJsonResponse<{ backups?: BackupEntry[] }>(
+        res,
+        'Error cargando backups.'
+      );
       setBackups(data.backups || []);
     }
   }, []);
 
-  const loadConversationMessages = useCallback(async (id: number) => {
-    const res = await fetch(`/api/conversations/${id}/messages`);
-    if (!res.ok) return;
-    const data = await res.json();
-    setActiveConversationId(id);
-    setMessages(data.messages || []);
-  }, []);
+  const loadConversationMessages = useCallback(
+    async (id: string, userOverride?: User | null) => {
+      const activeUser = userOverride !== undefined ? userOverride : cloudUser;
+      if (activeUser) {
+        const msgs = await listConversationMessages(activeUser.uid, id);
+        setActiveConversationId(id);
+        setMessages(msgs);
+        return;
+      }
+      const localMap = loadLocalMessagesMap();
+      const localMsgs = localMap[id];
+      if (Array.isArray(localMsgs)) {
+        setActiveConversationId(String(id));
+        setMessages(localMsgs);
+        return;
+      }
+      const res = await fetch(`/api/conversations/${id}/messages`);
+      if (!res.ok) {
+        setActiveConversationId(String(id));
+        setMessages([]);
+        return;
+      }
+      const data = await readJsonResponse<{ messages?: ChatMessage[] }>(
+        res,
+        'Error cargando mensajes.'
+      );
+      const normalized = (data.messages || []).map((m: ChatMessage) => ({
+        ...m,
+        id: String(m.id),
+        conversation_id: String(m.conversation_id),
+      }));
+      saveLocalMessagesForConversation(String(id), normalized);
+      setActiveConversationId(String(id));
+      setMessages(normalized);
+    },
+    [cloudUser]
+  );
 
   const refreshConversations = useCallback(
-    async (selectId?: number) => {
-      const res = await fetch('/api/conversations');
-      if (!res.ok) return;
-      const data = await res.json();
-      const list: Conversation[] = data.conversations || [];
+    async (selectId?: string, userOverride?: User | null) => {
+      const activeUser = userOverride !== undefined ? userOverride : cloudUser;
+      if (activeUser) {
+        let list = await listUserConversations(activeUser.uid);
+        if (list.length === 0) {
+          const created = await createUserConversation(
+            activeUser.uid,
+            'Nueva conversación'
+          );
+          list = [created];
+        }
+        setConversations(list);
+        const targetId =
+          selectId && list.some((c) => c.id === selectId)
+            ? selectId
+            : activeConversationId &&
+                list.some((c) => c.id === activeConversationId)
+              ? activeConversationId
+              : list[0].id;
+        await loadConversationMessages(targetId, activeUser);
+        return;
+      }
+
+      let list = loadLocalConversations();
+      if (list.length === 0) {
+        try {
+          const res = await fetch('/api/conversations');
+          if (res.ok) {
+            const data = await readJsonResponse<{ conversations?: Conversation[] }>(
+              res,
+              'Error cargando conversaciones.'
+            );
+            list = (data.conversations || []).map((c: Conversation) => ({
+              ...c,
+              id: String(c.id),
+            }));
+          }
+        } catch {
+          // ignore network errors
+        }
+      }
+      if (list.length === 0) {
+        const now = new Date().toISOString();
+        list = [
+          {
+            id: `local_${Date.now()}`,
+            title: 'Nueva conversación',
+            created_at: now,
+            updated_at: now,
+            message_count: 0,
+          },
+        ];
+      }
+      saveLocalConversations(list);
       setConversations(list);
       const targetId =
-        selectId ?? activeConversationId ?? (list[0] ? list[0].id : null);
-      if (targetId !== null) {
-        await loadConversationMessages(targetId);
-      }
+        selectId && list.some((c) => c.id === selectId)
+          ? selectId
+          : activeConversationId &&
+              list.some((c) => c.id === activeConversationId)
+            ? activeConversationId
+            : list[0].id;
+      await loadConversationMessages(targetId, null);
     },
-    [activeConversationId, loadConversationMessages]
+    [activeConversationId, cloudUser, loadConversationMessages]
   );
 
   useEffect(() => {
-    refreshProviders();
+    (async () => {
+      if (savedProvidersRef.current.length > 0) {
+        await pushProvidersToServer(savedProvidersRef.current);
+      }
+      await refreshProviders();
+    })();
     refreshWorkspace();
     refreshBackups();
-    refreshConversations();
   }, []);
 
-  const handleCreateConversation = async () => {
-    const res = await fetch('/api/conversations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setCloudUser(user);
+      setAuthReady(true);
+      if (user) {
+        try {
+          setStatusMessage('Sincronizando con Firebase Firestore...');
+          const profile = await ensureUserProfile(user);
+          const cloudProviders = await listUserProviders(user.uid);
+          const localProviders = loadLocalProviders();
+          const { merged, toUploadToCloud } = mergeProviderLists(
+            cloudProviders.map((cp) => ({
+              name: cp.name,
+              type: cp.type,
+              url: cp.url,
+              model: cp.model,
+              key: cp.key,
+              backupKeys: cp.backupKeys || [],
+              enabled: cp.enabled,
+              priority: cp.priority,
+            })),
+            localProviders
+          );
+          savedProvidersRef.current = merged;
+
+          for (const item of toUploadToCloud) {
+            try {
+              await saveUserProvider(user.uid, item);
+            } catch {
+              // non-blocking upload of local pre-login keys
+            }
+          }
+
+          if (merged.length > 0) {
+            await pushProvidersToServer(merged);
+          }
+          await refreshProviders();
+          if (profile.selectedProvider) {
+            saveSelectedProviderLocal(profile.selectedProvider);
+            setSelectedProvider(profile.selectedProvider);
+          }
+          await refreshConversations(undefined, user);
+          setStatusMessage(`Nube activa (${user.email || 'Google'})`);
+        } catch (err: unknown) {
+          setStatusMessage('Error al sincronizar con Firestore');
+          await showAlert(
+            'Error de sincronización',
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      } else {
+        const localProviders = loadLocalProviders();
+        savedProvidersRef.current = localProviders;
+        if (localProviders.length > 0) {
+          await pushProvidersToServer(localProviders);
+        }
+        await refreshProviders();
+        await refreshConversations(undefined, null);
+        setStatusMessage('Sesión local lista (claves guardadas en navegador)');
+      }
     });
-    if (res.ok) {
-      const data = await res.json();
-      await refreshConversations(data.conversation.id);
+    return unsubscribe;
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setAuthBusy(true);
+    try {
+      await signInWithGoogle();
+    } catch (err: unknown) {
+      await showAlert(
+        'Inicio de sesión',
+        err instanceof Error ? err.message : String(err)
+      );
+    } finally {
+      setAuthBusy(false);
     }
+  };
+
+  const handleGoogleSignOut = async () => {
+    const ok = await showConfirm(
+      'Cerrar sesión de nube',
+      'Tus datos seguirán guardados de forma segura en Firebase Firestore. ¿Desconectar esta sesión?',
+      'info'
+    );
+    if (!ok) return;
+    setAuthBusy(true);
+    try {
+      await signOutUser();
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+
+  const handleCreateConversation = async () => {
+    if (cloudUser) {
+      const created = await createUserConversation(cloudUser.uid);
+      await refreshConversations(created.id, cloudUser);
+      return;
+    }
+    const now = new Date().toISOString();
+    const created: Conversation = {
+      id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      title: 'Nueva conversación',
+      created_at: now,
+      updated_at: now,
+      message_count: 0,
+    };
+    const next = [created, ...loadLocalConversations()];
+    saveLocalConversations(next);
+    saveLocalMessagesForConversation(created.id, []);
+    setConversations(next);
+    setActiveConversationId(created.id);
+    setMessages([]);
   };
 
   const handleRenameConversation = async () => {
@@ -237,17 +567,33 @@ export function App() {
       conv.title
     );
     if (newTitle === null) return;
-    const res = await fetch(`/api/conversations/${conv.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: newTitle }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      await showAlert('Minato AI', data.error || 'Error al renombrar.');
+    if (cloudUser) {
+      try {
+        await renameUserConversation(cloudUser.uid, conv.id, newTitle);
+        await refreshConversations(conv.id, cloudUser);
+      } catch (err: unknown) {
+        await showAlert(
+          'Minato AI',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
       return;
     }
-    await refreshConversations(conv.id);
+    const clean = newTitle.trim();
+    if (!clean) {
+      await showAlert(
+        'Minato AI',
+        'El título de la conversación no puede estar vacío.'
+      );
+      return;
+    }
+    const next = loadLocalConversations().map((c) =>
+      c.id === conv.id
+        ? { ...c, title: clean, updated_at: new Date().toISOString() }
+        : c
+    );
+    saveLocalConversations(next);
+    setConversations(next);
   };
 
   const handleDeleteConversation = async () => {
@@ -259,12 +605,502 @@ export function App() {
       'danger'
     );
     if (!ok) return;
-    const res = await fetch(`/api/conversations/${conv.id}`, {
-      method: 'DELETE',
-    });
-    const data = await res.json();
-    if (res.ok) {
-      await refreshConversations(data.nextId);
+    if (cloudUser) {
+      await deleteUserConversation(cloudUser.uid, conv.id);
+      await refreshConversations(undefined, cloudUser);
+      return;
+    }
+    deleteLocalConversationData(conv.id);
+    await refreshConversations(undefined, null);
+  };
+
+  const handlePersistProvider = useCallback(
+    async (input: {
+      name: string;
+      oldName?: string;
+      type: ProviderType;
+      url: string;
+      model: string;
+      key?: string;
+      keepExistingKey?: boolean;
+      enabled: boolean;
+      priority: number;
+    }) => {
+      const { list, saved } = upsertLocalProvider(
+        savedProvidersRef.current,
+        input
+      );
+      savedProvidersRef.current = list;
+      if (cloudUser) {
+        await saveUserProvider(cloudUser.uid, {
+          name: saved.name,
+          oldName: input.oldName,
+          type: saved.type,
+          url: saved.url,
+          model: saved.model,
+          key: saved.key,
+          backupKeys: saved.backupKeys,
+          enabled: saved.enabled,
+          priority: saved.priority,
+        });
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleDeletePersistedProvider = useCallback(
+    async (name: string) => {
+      savedProvidersRef.current = deleteLocalProvider(
+        savedProvidersRef.current,
+        name
+      );
+      if (cloudUser) {
+        await deleteUserProvider(cloudUser.uid, name);
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleRotateProviderKey = useCallback(
+    async (input: {
+      name: string;
+      newKey?: string;
+      backupIndex?: number;
+      label?: string;
+      archiveOldKey?: boolean;
+      markOldExhausted?: boolean;
+      reactivateBackupIndex?: number;
+      deleteBackupIndex?: number;
+      fallbackMeta?: {
+        type: ProviderType;
+        url: string;
+        model: string;
+        enabled: boolean;
+        priority: number;
+      };
+    }) => {
+      // Ensure server has the provider record before rotating if server restarted
+      if (savedProvidersRef.current.length > 0) {
+        await pushProvidersToServer(savedProvidersRef.current);
+      }
+      const res = await fetch('/api/providers/rotate-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      await readJsonResponse(res, 'No se pudo cambiar la clave del proveedor.');
+
+      const existingProvider = providers.find((p) => p.name === input.name);
+      const meta =
+        input.fallbackMeta ||
+        (existingProvider
+          ? {
+              type: existingProvider.type,
+              url: existingProvider.url,
+              model: existingProvider.model,
+              enabled: existingProvider.enabled,
+              priority: existingProvider.priority,
+            }
+          : undefined);
+
+      const { list, updated } = rotateLocalProviderKey(
+        savedProvidersRef.current,
+        input.name,
+        input,
+        meta
+      );
+      savedProvidersRef.current = list;
+      if (cloudUser && updated) {
+        await saveUserProvider(cloudUser.uid, updated);
+      }
+      await refreshProviders();
+    },
+    [cloudUser, providers, pushProvidersToServer, refreshProviders]
+  );
+
+  const sendChatAttempt = useCallback(
+    async (
+      text: string,
+      onStreamUpdate: (info: {
+        provider: string;
+        model: string;
+        text: string;
+      }) => void,
+      attachments: UploadedAttachment[] = [],
+      options?: {
+        skipUserAppend?: boolean;
+        providerOverride?: string;
+        conversationIdOverride?: string;
+      }
+    ) => {
+      const targetConvId =
+        options?.conversationIdOverride || activeConversationId;
+      if (!targetConvId) return;
+
+      if (chatAbortRef.current) {
+        chatAbortRef.current.abort();
+      }
+      const abortController = new AbortController();
+      chatAbortRef.current = abortController;
+      activeStreamTextRef.current = '';
+      pendingAttemptRef.current = {
+        conversationId: targetConvId,
+        text,
+        attachments,
+        onStreamUpdate,
+      };
+
+      setBusy(true);
+      const activeProviderName =
+        options?.providerOverride ?? selectedProvider;
+      const activeConv = conversations.find((c) => c.id === targetConvId);
+      const displayText =
+        text ||
+        (attachments.length > 0
+          ? 'Reconoce, valida y analiza el contenido de los archivos adjuntos.'
+          : '');
+
+      // Build complete prior conversation history (never drops context across providers!)
+      let historySource = messages;
+      if (options?.skipUserAppend && historySource.length > 0) {
+        const lastMsg = historySource[historySource.length - 1];
+        if (
+          lastMsg.role === 'user' &&
+          lastMsg.content.trim() === displayText.trim()
+        ) {
+          historySource = historySource.slice(0, -1);
+        }
+      }
+      const previousHistory = formatHistoryForApi(historySource, 30);
+
+      let autoTitle: string | undefined;
+      if (activeConv && activeConv.title === 'Nueva conversación') {
+        const base =
+          displayText.trim() ||
+          (attachments[0]?.filename
+            ? `Archivo: ${attachments[0].filename}`
+            : '');
+        const singleLine = base.split(/\s+/).join(' ').trim();
+        if (singleLine) {
+          autoTitle =
+            singleLine.slice(0, 45) + (singleLine.length > 45 ? '...' : '');
+        }
+      }
+
+      if (!options?.skipUserAppend) {
+        const optimisticUser: ChatMessage = {
+          id: `local_${Date.now()}`,
+          conversation_id: targetConvId,
+          role: 'user',
+          content: displayText,
+          provider: activeProviderName,
+          model: '',
+          created_at: new Date().toISOString(),
+          attachments: attachments.length > 0 ? attachments : undefined,
+        };
+        const nextLocalMsgs = [...messages, optimisticUser];
+        setMessages(nextLocalMsgs);
+        if (!cloudUser) {
+          saveLocalMessagesForConversation(targetConvId, nextLocalMsgs);
+          const nowIso = new Date().toISOString();
+          const updatedConvs = loadLocalConversations().map((c) =>
+            c.id === targetConvId
+              ? {
+                  ...c,
+                  title: autoTitle || c.title,
+                  updated_at: nowIso,
+                  message_count: nextLocalMsgs.length,
+                }
+              : c
+          );
+          saveLocalConversations(updatedConvs);
+          setConversations(updatedConvs);
+        }
+      }
+
+      let failedProviderName =
+        activeProviderName || availableProviders[0] || '';
+      let isKeyError = false;
+      setStatusMessage(
+        `Conectando con ${activeProviderName || availableProviders[0] || 'IA'}...`
+      );
+
+      try {
+        if (!providersSyncedRef.current && savedProvidersRef.current.length > 0) {
+          await pushProvidersToServer(savedProvidersRef.current);
+        }
+
+        if (cloudUser && !options?.skipUserAppend) {
+          await addUserMessage(
+            cloudUser.uid,
+            targetConvId,
+            {
+              role: 'user',
+              content: displayText,
+              provider: activeProviderName,
+              model: '',
+              attachments,
+            },
+            autoTitle
+          );
+        }
+
+        const requestStream = async () =>
+          fetch('/api/chat/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: abortController.signal,
+            body: JSON.stringify({
+              clientManaged: true,
+              conversationId: targetConvId,
+              history: previousHistory,
+              message: text,
+              provider: activeProviderName || undefined,
+              attachmentIds: attachments.map((a) => a.id),
+            }),
+          });
+
+        let res = await requestStream();
+        if (res.status === 400 && savedProvidersRef.current.length > 0) {
+          // If server restarted in memory, resync keys and retry immediately
+          await pushProvidersToServer(savedProvidersRef.current);
+          res = await requestStream();
+        }
+
+        if (!res.ok) {
+          await readJsonResponse(res, 'Error al enviar mensaje.');
+        }
+
+        const reader = res.body?.getReader();
+        if (!reader) throw new Error('Stream no disponible.');
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+        let streamProvider = activeProviderName;
+        let streamModel = '';
+        let streamText = '';
+        let donePayload: {
+          provider: string;
+          model: string;
+          response: string;
+        } | null = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split(/\r?\n\r?\n/);
+          buffer = events.pop() ?? '';
+
+          for (const rawEvent of events) {
+            for (const rawLine of rawEvent.split(/\r?\n/)) {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) continue;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr || jsonStr === '[DONE]') continue;
+              let payload: {
+                event?: string;
+                provider?: string;
+                model?: string;
+                delta?: string;
+                response?: string;
+                error?: string;
+                keyError?: boolean;
+                backupIndex?: number;
+                newKeyPreview?: string;
+              };
+              try {
+                payload = JSON.parse(jsonStr);
+              } catch {
+                continue;
+              }
+              if (payload.event === 'start') {
+                streamProvider = payload.provider || streamProvider;
+                streamModel = payload.model || '';
+                setStatusMessage(
+                  `Generando respuesta con ${streamProvider}${streamModel ? ` (${streamModel})` : ''}...`
+                );
+                onStreamUpdate({
+                  provider: streamProvider,
+                  model: streamModel,
+                  text: streamText,
+                });
+              } else if (payload.event === 'key_rotated') {
+                const rotProv = payload.provider || streamProvider;
+                if (typeof payload.backupIndex === 'number') {
+                  const { list, updated } = rotateLocalProviderKey(
+                    savedProvidersRef.current,
+                    rotProv,
+                    {
+                      backupIndex: payload.backupIndex,
+                      archiveOldKey: true,
+                      markOldExhausted: true,
+                    }
+                  );
+                  savedProvidersRef.current = list;
+                  if (cloudUser && updated) {
+                    saveUserProvider(cloudUser.uid, updated).catch(() => {});
+                  }
+                  refreshProviders().catch(() => {});
+                }
+                setStatusMessage(
+                  `Clave anterior agotada en ${rotProv}; rotada a ${payload.newKeyPreview || 'respaldo'}`
+                );
+              } else if (payload.event === 'chunk') {
+                streamText += payload.delta || '';
+                activeStreamTextRef.current = streamText;
+                onStreamUpdate({
+                  provider: streamProvider,
+                  model: streamModel,
+                  text: streamText,
+                });
+              } else if (payload.event === 'done') {
+                donePayload = {
+                  provider: payload.provider || streamProvider,
+                  model: payload.model || streamModel,
+                  response: payload.response || streamText,
+                };
+                const info = donePayload.model
+                  ? `${donePayload.provider} (${donePayload.model})`
+                  : donePayload.provider;
+                setStatusMessage(`Respuesta recibida de ${info}`);
+              } else if (payload.event === 'error') {
+                failedProviderName = payload.provider || failedProviderName;
+                isKeyError = Boolean(payload.keyError);
+                throw new Error(payload.error || 'Error en proveedor.');
+              }
+            }
+          }
+        }
+
+        if (donePayload) {
+          if (cloudUser) {
+            await addUserMessage(cloudUser.uid, targetConvId, {
+              role: 'assistant',
+              content: donePayload.response,
+              provider: donePayload.provider,
+              model: donePayload.model,
+            });
+            await refreshConversations(targetConvId, cloudUser);
+          } else {
+            const assistantMsg: ChatMessage = {
+              id: `local_ast_${Date.now()}`,
+              conversation_id: targetConvId,
+              role: 'assistant',
+              content: donePayload.response,
+              provider: donePayload.provider,
+              model: donePayload.model,
+              created_at: new Date().toISOString(),
+            };
+            const existingLocal = loadLocalMessagesMap()[targetConvId] || messages;
+            const updatedMsgs = [...existingLocal, assistantMsg];
+            saveLocalMessagesForConversation(targetConvId, updatedMsgs);
+            setMessages(updatedMsgs);
+            const nowIso = new Date().toISOString();
+            const updatedConvs = loadLocalConversations().map((c) =>
+              c.id === targetConvId
+                ? {
+                    ...c,
+                    updated_at: nowIso,
+                    message_count: updatedMsgs.length,
+                  }
+                : c
+            );
+            saveLocalConversations(updatedConvs);
+            setConversations(updatedConvs);
+          }
+        }
+
+        pendingRetryRef.current = null;
+        pendingAttemptRef.current = null;
+      } catch (err: unknown) {
+        if (
+          abortController.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (cloudUser) {
+          await refreshConversations(targetConvId, cloudUser);
+        }
+        if (isKeyError || isQuotaOrKeyErrorMessage(msg)) {
+          pendingRetryRef.current = {
+            text,
+            attachments,
+            onStreamUpdate,
+          };
+          setKeySwitchModal({
+            providerName:
+              failedProviderName ||
+              activeProviderName ||
+              availableProviders[0] ||
+              'Groq',
+            reason: msg,
+            exhaustedMode: true,
+            hasRetry: true,
+          });
+        } else {
+          setStatusMessage('Error al generar respuesta');
+          await showAlert('Minato AI - Error', msg);
+        }
+      } finally {
+        if (chatAbortRef.current === abortController) {
+          chatAbortRef.current = null;
+          pendingAttemptRef.current = null;
+          activeStreamTextRef.current = '';
+          setBusy(false);
+        }
+      }
+    },
+    [
+      activeConversationId,
+      availableProviders,
+      cloudUser,
+      conversations,
+      messages,
+      pushProvidersToServer,
+      refreshConversations,
+      refreshProviders,
+      selectedProvider,
+      showAlert,
+    ]
+  );
+
+  const handleStopGeneration = useCallback(() => {
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    pendingAttemptRef.current = null;
+    activeStreamTextRef.current = '';
+    setBusy(false);
+    setStatusMessage('Generación detenida');
+  }, []);
+
+  const handleSelectProvider = async (name: string) => {
+    setSelectedProvider(name);
+    saveSelectedProviderLocal(name);
+    setStatusMessage(`Proveedor activo: ${name} (continúa el historial actual)`);
+    if (cloudUser) {
+      saveSelectedProviderPref(cloudUser.uid, name).catch(() => {});
+    }
+
+    // If a previous provider was stuck loading with no output yet, switch and retry immediately!
+    const pending = pendingAttemptRef.current;
+    if (chatAbortRef.current && pending && !activeStreamTextRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+      pendingAttemptRef.current = null;
+      await sendChatAttempt(
+        pending.text,
+        pending.onStreamUpdate,
+        pending.attachments,
+        {
+          skipUserAppend: true,
+          providerOverride: name,
+          conversationIdOverride: pending.conversationId,
+        }
+      );
     }
   };
 
@@ -277,97 +1113,9 @@ export function App() {
     }) => void,
     attachments: UploadedAttachment[] = []
   ) => {
-    if (!activeConversationId) return;
-    setBusy(true);
-    const displayText =
-      text ||
-      (attachments.length > 0
-        ? 'Reconoce, valida y analiza el contenido de los archivos adjuntos.'
-        : '');
-    const optimisticUser: ChatMessage = {
-      id: Date.now(),
-      conversation_id: activeConversationId,
-      role: 'user',
-      content: displayText,
-      provider: selectedProvider,
-      model: '',
-      created_at: new Date().toISOString(),
-      attachments: attachments.length > 0 ? attachments : undefined,
-    };
-    setMessages((prev) => [...prev, optimisticUser]);
-
-    try {
-      const res = await fetch('/api/chat/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          conversationId: activeConversationId,
-          message: text,
-          provider: selectedProvider || undefined,
-          attachmentIds: attachments.map((a) => a.id),
-        }),
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json();
-        throw new Error(errJson.error || 'Error al enviar mensaje.');
-      }
-
-      const reader = res.body?.getReader();
-      if (!reader) throw new Error('Stream no disponible.');
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let streamProvider = selectedProvider;
-      let streamModel = '';
-      let streamText = '';
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split('\n\n');
-        buffer = events.pop() ?? '';
-
-        for (const rawEvent of events) {
-          const line = rawEvent.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = JSON.parse(line.slice(5).trim());
-          if (payload.event === 'start') {
-            streamProvider = payload.provider || streamProvider;
-            streamModel = payload.model || '';
-            onStreamUpdate({
-              provider: streamProvider,
-              model: streamModel,
-              text: '',
-            });
-          } else if (payload.event === 'chunk') {
-            streamText += payload.delta || '';
-            onStreamUpdate({
-              provider: streamProvider,
-              model: streamModel,
-              text: streamText,
-            });
-          } else if (payload.event === 'done') {
-            const info = payload.model
-              ? `${payload.provider} (${payload.model})`
-              : payload.provider;
-            setStatusMessage(`Respuesta recibida de ${info}`);
-          } else if (payload.event === 'error') {
-            throw new Error(payload.error || 'Error en proveedor.');
-          }
-        }
-      }
-
-      await refreshConversations(activeConversationId);
-    } catch (err: unknown) {
-      await refreshConversations(activeConversationId);
-      await showAlert(
-        'Minato AI - Error',
-        err instanceof Error ? err.message : String(err)
-      );
-    } finally {
-      setBusy(false);
-    }
+    await sendChatAttempt(text, onStreamUpdate, attachments, {
+      skipUserAppend: false,
+    });
   };
 
   const handleSendSelectionToChat = (fileRef: string, snippet: string) => {
@@ -422,6 +1170,47 @@ export function App() {
             );
           })}
         </nav>
+
+        {/* Personal Firestore Cloud Account Box */}
+        <div className="border-t border-slate-800/80 px-3 py-3 text-[12px]">
+          {!authReady ? (
+            <div className="text-slate-500">Conectando nube...</div>
+          ) : cloudUser ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 text-emerald-400">
+                <Cloud size={13} className="shrink-0" />
+                <span className="truncate font-medium">Firestore activo</span>
+              </div>
+              <div className="truncate text-[11.5px] text-slate-300">
+                {cloudUser.email || cloudUser.displayName}
+              </div>
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={handleGoogleSignOut}
+                className="btn-base w-full justify-center py-1 text-[11.5px]"
+              >
+                <LogOut size={12} />
+                Desconectar
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="text-[11.5px] leading-snug text-slate-400">
+                Guarda tus chats y claves en tu Firebase Firestore privado.
+              </div>
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={handleGoogleSignIn}
+                className="btn-base btn-primary w-full justify-center py-1.5 text-[12px]"
+              >
+                <LogIn size={12} />
+                {authBusy ? 'Conectando...' : 'Entrar con Google'}
+              </button>
+            </div>
+          )}
+        </div>
 
         <div className="border-t border-slate-800/80 px-4 py-3 text-[12px]">
           <div className="truncate font-medium text-slate-300">
@@ -481,12 +1270,13 @@ export function App() {
               messages={messages}
               availableProviders={availableProviders}
               selectedProvider={selectedProvider}
-              onSelectProvider={setSelectedProvider}
-              onSelectConversation={loadConversationMessages}
+              onSelectProvider={handleSelectProvider}
+              onSelectConversation={(id) => loadConversationMessages(id)}
               onCreateConversation={handleCreateConversation}
               onRenameConversation={handleRenameConversation}
               onDeleteConversation={handleDeleteConversation}
               onSendMessage={handleSendMessage}
+              onStopGeneration={handleStopGeneration}
               workspaceFiles={workspaceFiles}
               activeProjectPath={activeProjectPath}
               draftInput={chatDraft}
@@ -495,6 +1285,13 @@ export function App() {
               onSelectItem={showSelect}
               onStatusMessage={setStatusMessage}
               onOpenProviders={() => setActiveTab('providers')}
+              onOpenKeySwitch={(providerName) =>
+                setKeySwitchModal({
+                  providerName,
+                  exhaustedMode: false,
+                  hasRetry: false,
+                })
+              }
               busy={busy}
             />
           )}
@@ -509,6 +1306,14 @@ export function App() {
               onConfirm={showConfirm}
               onAlert={showAlert}
               onBusyChange={setBusy}
+              onKeyError={(providerName, reason) =>
+                setKeySwitchModal({
+                  providerName,
+                  reason,
+                  exhaustedMode: true,
+                  hasRetry: false,
+                })
+              }
             />
           )}
 
@@ -531,6 +1336,15 @@ export function App() {
             <ProvidersTab
               providers={providers}
               presets={presets}
+              cloudActive={Boolean(cloudUser)}
+              selectedProvider={selectedProvider}
+              onUseInChat={async (providerName) => {
+                await handleSelectProvider(providerName);
+                setActiveTab('chat');
+              }}
+              onPersistProvider={handlePersistProvider}
+              onDeletePersistedProvider={handleDeletePersistedProvider}
+              onRotateKey={handleRotateProviderKey}
               onRefresh={refreshProviders}
               onConfirm={showConfirm}
               onAlert={showAlert}
@@ -550,6 +1364,7 @@ export function App() {
           {activeTab === 'settings' && (
             <SettingsTab
               status={systemStatus}
+              cloudUserEmail={cloudUser?.email || null}
               onRefreshWorkspace={() => refreshWorkspace()}
               onRefreshProviders={refreshProviders}
               onRefreshBackups={refreshBackups}
@@ -559,6 +1374,80 @@ export function App() {
       </div>
 
       <ModalDialog modal={modal} onClose={() => setModal(null)} />
+      <KeySwitchModal
+        request={keySwitchModal}
+        providers={providers}
+        availableProviders={availableProviders}
+        presets={presets}
+        onClose={() => setKeySwitchModal(null)}
+        onApplyNewKey={async ({
+          providerName,
+          newKey,
+          archiveOldKey,
+          markOldExhausted,
+          retry,
+        }) => {
+          await handleRotateProviderKey({
+            name: providerName,
+            newKey,
+            archiveOldKey,
+            markOldExhausted,
+          });
+          setKeySwitchModal(null);
+          setStatusMessage(`Nueva clave guardada para ${providerName}`);
+          if (retry && pendingRetryRef.current) {
+            const pending = pendingRetryRef.current;
+            pendingRetryRef.current = null;
+            await sendChatAttempt(
+              pending.text,
+              pending.onStreamUpdate,
+              pending.attachments,
+              { skipUserAppend: true, providerOverride: providerName }
+            );
+          }
+        }}
+        onSelectBackupKey={async ({
+          providerName,
+          backupIndex,
+          markOldExhausted,
+          retry,
+        }) => {
+          await handleRotateProviderKey({
+            name: providerName,
+            backupIndex,
+            archiveOldKey: true,
+            markOldExhausted,
+          });
+          setKeySwitchModal(null);
+          setStatusMessage(`Clave de respaldo activada en ${providerName}`);
+          if (retry && pendingRetryRef.current) {
+            const pending = pendingRetryRef.current;
+            pendingRetryRef.current = null;
+            await sendChatAttempt(
+              pending.text,
+              pending.onStreamUpdate,
+              pending.attachments,
+              { skipUserAppend: true, providerOverride: providerName }
+            );
+          }
+        }}
+        onSwitchProvider={async (altProvider, retry) => {
+          await handleSelectProvider(altProvider);
+          setKeySwitchModal(null);
+          setStatusMessage(`Cambiado a ${altProvider}`);
+          if (retry && pendingRetryRef.current) {
+            const pending = pendingRetryRef.current;
+            pendingRetryRef.current = null;
+            await sendChatAttempt(
+              pending.text,
+              pending.onStreamUpdate,
+              pending.attachments,
+              { skipUserAppend: true, providerOverride: altProvider }
+            );
+          }
+        }}
+        onOpenProvidersTab={() => setActiveTab('providers')}
+      />
     </div>
   );
 }

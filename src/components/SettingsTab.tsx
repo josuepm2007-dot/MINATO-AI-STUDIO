@@ -4,6 +4,7 @@ import type { SystemStatus } from '../types';
 
 interface SettingsTabProps {
   status: SystemStatus | null;
+  cloudUserEmail: string | null;
   onRefreshWorkspace: () => Promise<void>;
   onRefreshProviders: () => Promise<void>;
   onRefreshBackups: () => Promise<void>;
@@ -11,14 +12,31 @@ interface SettingsTabProps {
 
 export function SettingsTab({
   status,
+  cloudUserEmail,
   onRefreshWorkspace,
   onRefreshProviders,
   onRefreshBackups,
 }: SettingsTabProps) {
   const rows = [
     {
-      label: 'Modo de almacenamiento',
-      value: status?.paths.storageMode || 'Memoria de sesión + Sandbox efímero',
+      label: 'Persistencia en la nube',
+      value: cloudUserEmail
+        ? `Firebase Firestore activo (${cloudUserEmail})`
+        : 'Inactivo — inicia sesión con Google para respaldar también en Firestore',
+      mono: false,
+    },
+    {
+      label: 'Modo de almacenamiento local',
+      value:
+        status?.paths.storageMode ||
+        'Navegador (localStorage) + Sandbox (/tmp)',
+      mono: false,
+    },
+    {
+      label: 'Chats y proveedores',
+      value: cloudUserEmail
+        ? 'Claves guardadas en navegador + colección privada de Firebase Firestore'
+        : 'Claves guardadas permanentemente en el navegador (localStorage); chats en sesión hasta iniciar con Google',
       mono: false,
     },
     {

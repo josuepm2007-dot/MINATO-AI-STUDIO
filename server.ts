@@ -10,7 +10,11 @@ import {
   UploadAnalyzerStore,
   VALIDATION_RULES,
 } from './server/fileAnalyzer.ts';
-import { PROVIDER_PRESETS, ProviderRegistry } from './server/providers.ts';
+import {
+  isQuotaOrKeyError,
+  PROVIDER_PRESETS,
+  ProviderRegistry,
+} from './server/providers.ts';
 import type { ChatMessageInput } from './server/types.ts';
 import { BACKUPS_ROOT, SANDBOX_ROOT, WorkspaceManager } from './server/workspace.ts';
 
@@ -92,6 +96,7 @@ app.post('/api/providers', (req, res) => {
       url,
       model,
       key,
+      backupKeys,
       keepExistingKey,
       enabled,
       priority,
@@ -102,11 +107,82 @@ app.post('/api/providers', (req, res) => {
       url,
       model,
       key,
+      backupKeys: Array.isArray(backupKeys) ? backupKeys : undefined,
       keepExistingKey: Boolean(keepExistingKey),
       enabled: enabled !== false,
       priority: Number(priority || 100),
     });
     res.json({
+      providers: providers.listPublic(),
+      available: providers.availableProviders(),
+    });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+app.post('/api/providers/sync', (req, res) => {
+  try {
+    const list = Array.isArray(req.body?.providers) ? req.body.providers : [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const name = String(item.name || '').trim();
+      const url = String(item.url || '').trim();
+      const model = String(item.model || '').trim();
+      if (!name || !url || !model) continue;
+      providers.upsert(name, {
+        oldName: name,
+        type: item.type || 'auto',
+        url,
+        model,
+        key: typeof item.key === 'string' ? item.key : '',
+        backupKeys: Array.isArray(item.backupKeys) ? item.backupKeys : undefined,
+        keepExistingKey: typeof item.key !== 'string' || !item.key,
+        enabled: item.enabled !== false,
+        priority: Number(item.priority || 100),
+      });
+    }
+    res.json({
+      providers: providers.listPublic(),
+      available: providers.availableProviders(),
+    });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+app.post('/api/providers/rotate-key', (req, res) => {
+  try {
+    const {
+      name,
+      newKey,
+      backupIndex,
+      label,
+      archiveOldKey,
+      markOldExhausted,
+      reactivateBackupIndex,
+      deleteBackupIndex,
+    } = req.body || {};
+    const rotated = providers.rotateKey(String(name || '').trim(), {
+      newKey: typeof newKey === 'string' ? newKey : undefined,
+      backupIndex: typeof backupIndex === 'number' ? backupIndex : undefined,
+      label: typeof label === 'string' ? label : undefined,
+      archiveOldKey: archiveOldKey !== false,
+      markOldExhausted: Boolean(markOldExhausted),
+      reactivateBackupIndex:
+        typeof reactivateBackupIndex === 'number'
+          ? reactivateBackupIndex
+          : undefined,
+      deleteBackupIndex:
+        typeof deleteBackupIndex === 'number' ? deleteBackupIndex : undefined,
+    });
+    res.json({
+      ok: true,
+      rotated,
       providers: providers.listPublic(),
       available: providers.availableProviders(),
     });
@@ -140,6 +216,23 @@ app.post('/api/providers/test', async (req, res) => {
       useStoredKey: Boolean(useStoredKey),
     });
     res.json({ ok: true, message: `Conexión correcta.\nRespuesta: ${answer}` });
+  } catch (err: unknown) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
+
+app.post('/api/providers/models', async (req, res) => {
+  try {
+    const { name, type, url, key, useStoredKey } = req.body || {};
+    const models = await providers.listAvailableModels(name, {
+      type,
+      url,
+      key,
+      useStoredKey: Boolean(useStoredKey),
+    });
+    res.json({ models });
   } catch (err: unknown) {
     res.status(400).json({
       error: err instanceof Error ? err.message : String(err),
@@ -256,7 +349,8 @@ app.get('/api/files/:id', (req, res) => {
 });
 
 app.post('/api/chat/stream', async (req, res) => {
-  const convId = Number(req.body?.conversationId);
+  const clientManaged = Boolean(req.body?.clientManaged);
+  const rawConvId = Number(req.body?.conversationId);
   const rawText = String(req.body?.message || '').trim();
   const preferred = req.body?.provider ? String(req.body.provider) : undefined;
   const attachmentIds = Array.isArray(req.body?.attachmentIds)
@@ -274,9 +368,16 @@ app.post('/api/chat/stream', async (req, res) => {
     res.status(400).json({ error: 'El mensaje está vacío.' });
     return;
   }
-  if (!conversations.getConversation(convId)) {
-    res.status(404).json({ error: 'Conversación no encontrada.' });
-    return;
+
+  let convId = rawConvId;
+  if (!clientManaged) {
+    const existing = Number.isFinite(convId)
+      ? conversations.getConversation(convId)
+      : null;
+    if (!existing) {
+      const fallbackConv = conversations.createConversation();
+      convId = fallbackConv.id;
+    }
   }
 
   const available = providers.availableProviders();
@@ -288,7 +389,44 @@ app.post('/api/chat/stream', async (req, res) => {
     return;
   }
 
-  const previousContext = conversations.getContextMessages(convId, 20);
+  const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+  const clientHistory: Array<{ role: 'user' | 'assistant'; content: string }> =
+    rawHistory
+      .slice(-30)
+      .filter(
+        (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
+          Boolean(
+            m &&
+              typeof m === 'object' &&
+              ((m as { role?: unknown }).role === 'user' ||
+                (m as { role?: unknown }).role === 'assistant') &&
+              typeof (m as { content?: unknown }).content === 'string'
+          )
+      )
+      .map((m: { role: 'user' | 'assistant'; content: string }) => ({
+        role: m.role,
+        content: m.content.slice(0, 40_000),
+      }));
+
+  const serverContext = !clientManaged
+    ? conversations.getContextMessages(convId, 30)
+    : [];
+
+  let previousContext =
+    clientManaged || clientHistory.length > serverContext.length
+      ? clientHistory
+      : serverContext;
+
+  if (previousContext.length > 0) {
+    const lastTurn = previousContext[previousContext.length - 1];
+    if (
+      lastTurn.role === 'user' &&
+      lastTurn.content.trim() === text.trim()
+    ) {
+      previousContext = previousContext.slice(0, -1);
+    }
+  }
+
   const attachedFiles = resolveAtMentions(text);
   const attachmentSummaries = uploadedRecords.map((r) =>
     uploadStore.toPublicSummary(r)
@@ -300,14 +438,24 @@ app.post('/api/chat/stream', async (req, res) => {
     preferred && available.includes(preferred) ? preferred : available[0];
   const chosenModel = providers.get(chosenName)?.model || '';
 
-  conversations.addMessage(
-    convId,
-    'user',
-    text,
-    chosenName,
-    chosenModel,
-    attachmentSummaries
-  );
+  if (!clientManaged) {
+    const currentMsgs = conversations.getMessages(convId);
+    const lastStored = currentMsgs[currentMsgs.length - 1];
+    const isDuplicateUserTurn =
+      lastStored &&
+      lastStored.role === 'user' &&
+      lastStored.content.trim() === text.trim();
+    if (!isDuplicateUserTurn) {
+      conversations.addMessage(
+        convId,
+        'user',
+        text,
+        chosenName,
+        chosenModel,
+        attachmentSummaries
+      );
+    }
+  }
 
   const promptSections = [text];
   if (attachedFiles.length > 0) {
@@ -326,7 +474,9 @@ app.post('/api/chat/stream', async (req, res) => {
     {
       role: 'system',
       content:
-        'Eres MINATO AI STUDIO, un asistente experto en programación, Linux, análisis universal de archivos y arquitectura de software. Cuando el usuario adjunte archivos analizados por el sistema, interpreta el formato detectado, el estado de validación, los metadatos y el contenido extraído con precisión. Si un archivo es binario sin capa de texto, corrupto o cifrado, explica claramente qué se pudo leer y sus limitaciones sin inventar contenido.',
+        'Eres MINATO AI STUDIO, un asistente experto en programación, Linux, análisis universal de archivos y arquitectura de software. ' +
+        'REGLA DE CONTINUIDAD ENTRE PROVEEDORES: Todo el historial de mensajes previos (incluidas respuestas anteriores del asistente y archivos adjuntos) pertenece a esta misma conversación activa contigo. Si el usuario cambió de proveedor o modelo entre mensajes, debes continuar exactamente en el mismo punto y tema donde quedó la conversación usando el contexto previo, sin pedirle que repita qué están haciendo ni mencionar cambios internos de proveedor salvo que te lo pregunte. ' +
+        'Cuando el usuario adjunte archivos analizados por el sistema, interpreta el formato detectado, el estado de validación, los metadatos y el contenido extraído con precisión. Si un archivo es binario sin capa de texto, corrupto o cifrado, explica claramente qué se pudo leer y sus limitaciones sin inventar contenido.',
     },
     ...previousContext,
     {
@@ -340,36 +490,63 @@ app.post('/api/chat/stream', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
 
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
   const sendEvent = (payload: unknown) => {
+    if (res.writableEnded || abortController.signal.aborted) return;
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
   try {
-    for await (const ev of providers.askStream(messages, preferred)) {
+    for await (const ev of providers.askStream(
+      messages,
+      preferred,
+      abortController.signal
+    )) {
+      if (abortController.signal.aborted) break;
       if (ev.event === 'done') {
-        const stored = conversations.addMessage(
-          convId,
-          'assistant',
-          ev.response,
-          ev.provider,
-          ev.model
-        );
-        sendEvent({
-          ...ev,
-          message: stored,
-          conversation: conversations.getConversation(convId),
-        });
+        if (clientManaged) {
+          sendEvent({
+            ...ev,
+            attachmentSummaries,
+          });
+        } else {
+          const stored = conversations.addMessage(
+            convId,
+            'assistant',
+            ev.response,
+            ev.provider,
+            ev.model
+          );
+          sendEvent({
+            ...ev,
+            message: stored,
+            conversation: conversations.getConversation(convId),
+          });
+        }
       } else {
         sendEvent(ev);
       }
     }
   } catch (err: unknown) {
-    sendEvent({
-      event: 'error',
-      error: err instanceof Error ? err.message : String(err),
-    });
+    if (!abortController.signal.aborted) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendEvent({
+        event: 'error',
+        error: msg,
+        keyError: isQuotaOrKeyError(msg),
+        provider: chosenName,
+      });
+    }
   } finally {
-    res.end();
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 });
 
@@ -671,6 +848,26 @@ app.post('/api/agent/analyze-syntax', async (_req, res) => {
     });
   }
 });
+
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Endpoint de API no encontrado.' });
+});
+
+app.use(
+  (
+    err: unknown,
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    if (req.path.startsWith('/api')) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg || 'Error interno del servidor.' });
+      return;
+    }
+    next(err);
+  }
+);
 
 async function startServer() {
   if (!isProduction) {

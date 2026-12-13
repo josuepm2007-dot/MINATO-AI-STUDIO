@@ -5,6 +5,7 @@ import {
   Database,
   FileCheck2,
   FilePlus2,
+  KeyRound,
   MessageSquare,
   Paperclip,
   Pencil,
@@ -12,6 +13,7 @@ import {
   Plus,
   Send,
   ShieldAlert,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -28,15 +30,16 @@ import {
   getValidationMeta,
 } from './FileInspectorModal';
 import { extractCodeBlocks, MarkdownView } from './MarkdownView';
+import { readJsonResponse } from '../utils/http';
 
 interface ChatTabProps {
   conversations: Conversation[];
-  activeConversationId: number | null;
+  activeConversationId: string | null;
   messages: ChatMessage[];
   availableProviders: string[];
   selectedProvider: string;
   onSelectProvider: (name: string) => void;
-  onSelectConversation: (id: number) => void;
+  onSelectConversation: (id: string) => void;
   onCreateConversation: () => void;
   onRenameConversation: () => void;
   onDeleteConversation: () => void;
@@ -49,6 +52,7 @@ interface ChatTabProps {
     }) => void,
     attachments?: UploadedAttachment[]
   ) => Promise<void>;
+  onStopGeneration: () => void;
   workspaceFiles: WorkspaceFile[];
   activeProjectPath: string;
   draftInput: string;
@@ -61,6 +65,7 @@ interface ChatTabProps {
   ) => Promise<string | null>;
   onStatusMessage: (msg: string) => void;
   onOpenProviders: () => void;
+  onOpenKeySwitch: (providerName: string) => void;
   busy: boolean;
 }
 
@@ -76,6 +81,7 @@ export function ChatTab({
   onRenameConversation,
   onDeleteConversation,
   onSendMessage,
+  onStopGeneration,
   workspaceFiles,
   activeProjectPath,
   draftInput,
@@ -84,6 +90,7 @@ export function ChatTab({
   onSelectItem,
   onStatusMessage,
   onOpenProviders,
+  onOpenKeySwitch,
   busy,
 }: ChatTabProps) {
   const [streamingInfo, setStreamingInfo] = useState<{
@@ -120,6 +127,12 @@ export function ChatTab({
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, streamingInfo]);
 
+  useEffect(() => {
+    if (!busy) {
+      setStreamingInfo(null);
+    }
+  }, [busy]);
+
   const uploadAndAnalyzeFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
@@ -135,10 +148,10 @@ export function ChatTab({
         method: 'POST',
         body: formData,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'No se pudieron analizar los archivos.');
-      }
+      const data = await readJsonResponse<{ files?: UploadedAttachment[] }>(
+        res,
+        'No se pudieron analizar los archivos.'
+      );
       const analyzed: UploadedAttachment[] = data.files || [];
       setPendingAttachments((prev) => [...prev, ...analyzed]);
       onStatusMessage(
@@ -219,8 +232,6 @@ export function ChatTab({
       );
     } catch {
       setPendingAttachments(attachmentsToSend);
-    } finally {
-      setStreamingInfo(null);
     }
   };
 
@@ -393,10 +404,20 @@ export function ChatTab({
               Copiar código
             </button>
             <select
-              disabled={busy}
               value={selectedProvider}
-              onChange={(e) => onSelectProvider(e.target.value)}
+              onChange={(e) => {
+                const nextProv = e.target.value;
+                if (busy) {
+                  setStreamingInfo({
+                    provider: nextProv,
+                    model: '',
+                    text: '',
+                  });
+                }
+                onSelectProvider(nextProv);
+              }}
               aria-label="Proveedor de IA"
+              title="Cambiar proveedor manteniendo el historial actual de la conversación"
               className="field-input py-1.5 text-[12px]"
             >
               {availableProviders.length === 0 ? (
@@ -409,6 +430,20 @@ export function ChatTab({
                 ))
               )}
             </select>
+            {availableProviders.length > 0 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  onOpenKeySwitch(selectedProvider || availableProviders[0])
+                }
+                title="Cambiar o rotar la API Key de este proveedor"
+                className="btn-base py-1.5 text-[12px] text-sky-300"
+              >
+                <KeyRound size={13} />
+                Cambiar clave
+              </button>
+            )}
           </div>
         </div>
 
@@ -679,19 +714,34 @@ export function ChatTab({
                 </span>
               </div>
 
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  uploading ||
-                  (!draftInput.trim() && pendingAttachments.length === 0)
-                }
-                onClick={handleSend}
-                className="btn-base btn-primary py-1.5 text-[12.5px]"
-              >
-                <Send size={13} />
-                Enviar mensaje
-              </button>
+              <div className="flex items-center gap-2">
+                {busy && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStreamingInfo(null);
+                      onStopGeneration();
+                    }}
+                    className="btn-base btn-danger py-1.5 text-[12.5px]"
+                  >
+                    <Square size={12} />
+                    Detener
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={
+                    busy ||
+                    uploading ||
+                    (!draftInput.trim() && pendingAttachments.length === 0)
+                  }
+                  onClick={handleSend}
+                  className="btn-base btn-primary py-1.5 text-[12.5px]"
+                >
+                  <Send size={13} />
+                  Enviar mensaje
+                </button>
+              </div>
             </div>
           </div>
         </div>
